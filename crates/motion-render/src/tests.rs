@@ -2106,3 +2106,35 @@ fn motion_blur_takes_the_samples_the_motion_needs() {
     assert_eq!(samples(json!([{"id": "g", "kind": "comp", "transform": {"position": {"keys": [{"at": 0, "v": [0, 0], "ease": "linear"}, {"at": 1, "v": [480, 0]}]}},
         "layers": [{"id": "r", "kind": "shape", "shape": "rect", "size": [20, 40], "fill": "#ffffff", "transform": {"position": [100, 90]}}]}]), 1.0), 5);
 }
+
+/// A rotated path draws the same picture as the same outline rotated in its
+/// own data, and reaches the per-tile split (it is drawn in canvas space):
+/// a rotated path that skipped the split scanned all of its segments for
+/// every pixel it touched (12× slower on ink-heavy frames).
+#[test]
+fn rotated_paths_draw_alike_and_split_per_tile() {
+    // A wobbly ring of 400 points: many segments, like an inked outline.
+    let pts = |rot: f64| -> String {
+        let (s, c) = rot.to_radians().sin_cos();
+        let mut d = String::new();
+        for i in 0..400 {
+            let a = std::f64::consts::TAU * i as f64 / 400.0;
+            let r = 60.0 + 6.0 * (a * 7.0).sin();
+            let (x, y) = (r * a.cos(), 0.6 * r * a.sin());
+            let (x, y) = (x * c - y * s, x * s + y * c);
+            d.push_str(&format!("{} {x:.4} {y:.4} ", if i == 0 { "M" } else { "L" }));
+        }
+        d + "Z"
+    };
+    let rotated = project(json!([{"id": "p", "kind": "shape", "shape": "path", "d": pts(0.0), "fill": "#ffcc00", "transform": {"position": [160, 90], "rotation": 30}}]));
+    let baked = project(json!([{"id": "p", "kind": "shape", "shape": "path", "d": pts(30.0), "fill": "#ffcc00", "transform": {"position": [160, 90]}}]));
+    let (a, b) = (Compiled::new(&rotated), Compiled::new(&baked));
+    let mut r = cpu();
+    let (ia, ib) = (r.render(&a, 0.0), r.render(&b, 0.0));
+    let worst = ia.pixels().zip(ib.pixels()).map(|(p, q)| (0..4).map(|k| (p.0[k] as i32 - q.0[k] as i32).abs()).max().unwrap()).max().unwrap();
+    assert!(worst <= 2, "rotated and pre-rotated outlines differ by {worst} levels");
+    // The rotated layer's path was split into per-tile pieces.
+    let list = r.build_lists(&[a.frame(0.0)], None).remove(0);
+    let split = list.prims.iter().filter(|p| p.kind[0] == crate::list::PRIM_SHAPE && p.kind[1] == crate::list::SHAPE_PATH && p.geom2[3] > 0.5).count();
+    assert!(split > 4, "a rotated path should be split per tile ({split} pieces)");
+}

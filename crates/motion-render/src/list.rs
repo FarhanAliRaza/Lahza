@@ -2050,18 +2050,27 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
         Some(r) => path::roughen(&subpaths, r, tolerance),
         None => subpaths,
     };
-    let mut add = |prim: Prim, bounds: [f64; 4], pad: f64| {
-        if let Some((prim, _)) = with_inverse(prim, matrix, opacity) {
+    let mut add = |prim: Prim, bounds: [f64; 4], pad: f64, forward: Proj| {
+        if let Some((prim, _)) = with_inverse(prim, forward, opacity) {
             let pad = pad + prim.inv_x[3] as f64 * 1.5;
-            items.push(Item { prim, forward: matrix, bounds: [bounds[0] - pad, bounds[1] - pad, bounds[2] + pad, bounds[3] + pad] });
+            items.push(Item { prim, forward, bounds: [bounds[0] - pad, bounds[1] - pad, bounds[2] + pad, bounds[3] + pad] });
         }
     };
+    // A rotated or sheared (affine) path is drawn in canvas space instead:
+    // the same picture, but axis-aligned, so `split_path` can cut it into
+    // per-tile pieces and each pixel scans only the segments near it (a
+    // rotated path otherwise scans all of them, for every pixel it touches).
+    // Solid fills only: gradients are defined in the path's own space.
+    let rotated = matrix.is_affine() && (matrix.0[1].abs() > 1e-12 || matrix.0[3].abs() > 1e-12);
+    let to_canvas = |lines: Vec<Vec<(f64, f64)>>| -> Vec<Vec<(f64, f64)>> { lines.into_iter().map(|l| l.into_iter().map(|(x, y)| matrix.apply(x, y)).collect()).collect() };
     if let Some(fill) = &s.fill {
         let lines: Vec<Vec<(f64, f64)>> = subpaths.iter().map(|(p, _)| p.clone()).collect();
+        let bake = rotated && matches!(fill, PaintState::Solid(_));
+        let (lines, forward) = if bake { (to_canvas(lines), Proj::IDENTITY) } else { (lines, matrix) };
         let (first, count, b) = push_segments(&lines, true, segments);
         let mut prim = Prim { kind: [PRIM_SHAPE, SHAPE_PATH, blend, FLAG_FILL], geom2: [f32::from_bits(first), f32::from_bits(count), 0.0, 0.0], ..Default::default() };
         set_fill(&mut prim, fill, stops, b);
-        add(prim, b, 0.0);
+        add(prim, b, 0.0, forward);
     }
     if let Some((color, width)) = s.stroke {
         let (t0, t1) = (s.trim.x().clamp(0.0, 1.0), s.trim.y().clamp(0.0, 1.0));
@@ -2093,6 +2102,8 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
                     Some(ink) => path::ink_outline(&lines, width, ink, tolerance),
                     None => stroke_outline(&lines, width, style, tolerance),
                 };
+                let bake = rotated && centreline.is_none();
+                let (outline, forward) = if bake { (to_canvas(outline), Proj::IDENTITY) } else { (outline, matrix) };
                 let (first, count, b) = push_segments(&outline, true, segments);
                 if count > 0 {
                     let mut prim = Prim { kind: [PRIM_SHAPE, SHAPE_PATH, blend, FLAG_FILL], geom2: [f32::from_bits(first), f32::from_bits(count), 0.0, 0.0], ..Default::default() };
@@ -2100,7 +2111,7 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
                         (Some(c), Some(a)) => set_along(&mut prim, c, a, stops),
                         _ => set_fill(&mut prim, &PaintState::Solid(color), stops, b),
                     }
-                    add(prim, b, 0.0);
+                    add(prim, b, 0.0, forward);
                 }
                 return items;
             }
@@ -2118,7 +2129,7 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
                     push_params(&measured, segments);
                     set_along(&mut prim, (first, count), a, stops);
                 }
-                add(prim, b, width / 2.0);
+                add(prim, b, width / 2.0, matrix);
             }
         }
     }

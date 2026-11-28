@@ -712,10 +712,14 @@ impl Renderer {
         if lists.len() > 1 {
             accum.fill([0.0; 4]);
         }
+        let stats = std::env::var_os("LAHZA_MOTION_STATS").is_some();
         for list in lists {
             // Every group is drawn in full before it is read.
             groups.resize(list.group_texels as usize, [0.0; 4]);
+            let (mut group_px, mut group_ms) = (0u64, 0f64);
+            let mut slow: Vec<(f64, u32, u32, f32)> = Vec::new();
             for g in &list.groups {
+                let started = std::time::Instant::now();
                 if let Some(i) = g.shader {
                     shader::paint_cpu(&list.shaders[i as usize], g, groups, self.threads);
                     continue;
@@ -740,11 +744,47 @@ impl Renderer {
                 raster::raster(list, &g.target, &src, &mut target[..n], raster::Write::Replace, self.threads);
                 groups[g.offset as usize..g.offset as usize + n].copy_from_slice(&target[..n]);
                 raster::blur(groups, g.offset as usize, g.target.width as usize, g.target.height as usize, g.sigma, g.clamp, self.threads);
+                if stats {
+                    let ms = started.elapsed().as_secs_f64() * 1e3;
+                    group_px += n as u64;
+                    group_ms += ms;
+                    slow.push((ms, g.target.width, g.target.height, g.sigma));
+                }
             }
+            if stats {
+                // Work the tiles hold: per tile, its primitives and the path
+                // segments they scan for every pixel.
+                let mut seg_work = 0u64;
+                let mut prim_refs = 0u64;
+                for t in 0..list.ranges.len() / 2 {
+                    let (a, c) = (list.ranges[t * 2] as usize, list.ranges[t * 2 + 1] as usize);
+                    prim_refs += c as u64;
+                    for &i in &list.indices[a..a + c] {
+                        let p = &list.prims[i as usize];
+                        if p.kind[0] == crate::list::PRIM_SHAPE && p.kind[1] == crate::list::SHAPE_PATH {
+                            seg_work += p.geom2[1].to_bits() as u64;
+                        }
+                    }
+                }
+                slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let main_px = (list.main().width * list.main().height) as u64;
+                eprintln!(
+                    "stats: groups {} ({:.1} Mpx, {:.0} ms) · main {:.1} Mpx · prims {} · tile refs {} · segments {} · segment scans per pixel ≈ {:.0}",
+                    list.groups.len(), group_px as f64 / 1e6, group_ms, main_px as f64 / 1e6, list.prims.len(), prim_refs, list.segments.len(),
+                    seg_work as f64 / (list.ranges.len() / 2).max(1) as f64
+                );
+                for (ms, w, h, sigma) in slow.iter().take(6) {
+                    eprintln!("  group {w}×{h} σ{sigma:.1}: {ms:.0} ms");
+                }
+            }
+            let main_started = std::time::Instant::now();
             let src = raster::Sources { atlas: &self.fonts.atlas, images: &self.images.texels, groups, footage: &self.footage.dynamic, ops: &list.ops };
             let write = if lists.len() == 1 { raster::Write::Replace } else { raster::Write::Accumulate(weight) };
             // Each list has its own main target (its tile ranges sit after its groups).
             raster::raster(list, &list.main(), &src, accum, write, self.threads);
+            if stats {
+                eprintln!("  main pass: {:.0} ms", main_started.elapsed().as_secs_f64() * 1e3);
+            }
         }
         let mut out = vec![0u8; w * h * 4];
         raster::resolve(accum, &mut out, self.threads);
