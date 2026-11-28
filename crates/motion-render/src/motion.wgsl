@@ -681,6 +681,15 @@ fn soft_blur(prim: Prim, p: vec2<f32>, sigma: f32) -> vec4<f32> {
     return acc;
 }
 
+// A pre-blurred copy of a group's picture (raster.rs `from_copy`).
+fn sample_copy(prim: Prim, c: vec4<f32>, p: vec2<f32>) -> vec4<f32> {
+    var q = prim;
+    q.kind.y = 1u;
+    q.geom = vec4<f32>(c.y, c.z, 1.0, 0.0);
+    q.geom2.x = c.x;
+    return sample_image(q, p * c.w);
+}
+
 fn sample_post(prim: Prim, l: vec2<f32>) -> vec4<f32> {
     let start = bitcast<u32>(prim.paint.z);
     let end = start + bitcast<u32>(prim.paint.w);
@@ -693,6 +702,11 @@ fn sample_post(prim: Prim, l: vec2<f32>) -> vec4<f32> {
     var sharpen = vec2<f32>(0.0);
     var chroma = vec3<f32>(0.0);
     var has_chroma = false;
+    // Pre-blurred copies (offset bits, width, height, texel scale).
+    var sharpen_copy = vec4<f32>(0.0);
+    var has_sharpen_copy = false;
+    var chroma_copy = vec4<f32>(0.0);
+    var has_chroma_copy = false;
     var rim_dir = vec2<f32>(0.0);
     var rim_col = vec4<f32>(0.0);
     var has_rim = false;
@@ -714,9 +728,17 @@ fn sample_post(prim: Prim, l: vec2<f32>) -> vec4<f32> {
             has_split = true;
         } else if h.x == 23.0 {
             sharpen = h.zw;
+            if u32(h.y) >= 2u {
+                sharpen_copy = b_ops[i + 1u];
+                has_sharpen_copy = true;
+            }
         } else if h.x == 24.0 {
             chroma = vec3<f32>(h.z, b_ops[i + 1u].xy);
             has_chroma = true;
+            if u32(h.y) >= 3u {
+                chroma_copy = b_ops[i + 2u];
+                has_chroma_copy = true;
+            }
         } else if h.x == 25.0 {
             rim_dir = h.zw;
             rim_col = b_ops[i + 1u];
@@ -731,12 +753,22 @@ fn sample_post(prim: Prim, l: vec2<f32>) -> vec4<f32> {
         c = vec4<f32>(r.x, c.y, b.z, max(max(c.w, r.w), b.w));
     }
     if sharpen.x > 0.0 {
-        let b = soft_blur(prim, uv, sharpen.x);
+        var b = vec4<f32>(0.0);
+        if has_sharpen_copy {
+            b = sample_copy(prim, sharpen_copy, uv);
+        } else {
+            b = soft_blur(prim, uv, sharpen.x);
+        }
         c = max(c + sharpen.y * (c - b), vec4<f32>(0.0));
         c.w = min(c.w, 1.0);
     }
     if has_chroma {
-        let b = soft_blur(prim, uv + chroma.yz, max(chroma.x, 1e-3));
+        var b = vec4<f32>(0.0);
+        if has_chroma_copy {
+            b = sample_copy(prim, chroma_copy, uv + chroma.yz);
+        } else {
+            b = soft_blur(prim, uv + chroma.yz, max(chroma.x, 1e-3));
+        }
         if c.w > 0.0 && b.w > 0.0 {
             let cs = c.xyz / c.w;
             let bs = b.xyz / b.w;

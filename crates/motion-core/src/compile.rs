@@ -2354,12 +2354,31 @@ fn layer(layers: &[CLayer], i: usize, tc: f64, inherited: Option<Step>, space: &
                     }
                     _ => {}
                 }
+                // An effect that does nothing now is left out, so a layer
+                // whose only effect is idle (a whip's blur between whips)
+                // draws directly instead of through an offscreen picture.
+                let idle = match p.kind {
+                    PostKind::DirectionalBlur | PostKind::RgbSplit => v[0].hypot(v[1]) < 0.25,
+                    PostKind::Sharpen => v[0] < 0.3 || v[1].abs() < 1e-3,
+                    PostKind::ChromaBlur => v[0] < 0.3 && v[1].hypot(v[2]) < 0.25,
+                    PostKind::Mottle | PostKind::Grain | PostKind::Vignette | PostKind::Exposure => v[0].abs() < 1e-4,
+                    PostKind::Displace => v[0].abs() < 0.05,
+                    PostKind::Rim => v[2] <= 1e-3 || v[0].hypot(v[1]) < 0.25,
+                    _ => false,
+                };
+                if idle {
+                    return None;
+                }
                 // Grain changes every frame (and holds on stepped frames).
                 let seed = if p.kind == PostKind::Grain { p.seed.wrapping_add((t * 240.0).floor() as i64 as u32) } else { p.seed };
                 Some(EffectState::Post(PostState { kind: p.kind, v, colors, stops: p.stops.clone(), path: p.path.clone(), seed }))
             }
             CEffect::Glow { color, radius, intensity } => {
-                Some(EffectState::Glow { color: clamp_color(color.at(t)), sigma: radius.at(t).max(0.0) * scale, intensity: intensity.at(t).max(0.0) })
+                let intensity = intensity.at(t).max(0.0);
+                if intensity <= 1e-4 {
+                    return None;
+                }
+                Some(EffectState::Glow { color: clamp_color(color.at(t)), sigma: radius.at(t).max(0.0) * scale, intensity })
             }
         })
         .collect();

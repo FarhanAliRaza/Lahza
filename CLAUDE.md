@@ -97,6 +97,12 @@ as part of correctness when building features:
   paths instead of adding per-frame full-canvas work.
 - Blurs go through `blur_plane`, which downsamples for large sigmas; use it
   rather than new full-resolution passes.
+- Motion renderer: `LAHZA_MOTION_STATS=1` prints, per frame, the offscreen
+  groups (count, megapixels, time, the slowest), the main pass time and the
+  path segments each pixel scans. A path that cannot be split per tile, or an
+  effect that forces an offscreen picture while doing nothing, shows up there
+  first. Per-pixel effects that need a blurred picture sample a pre-blurred,
+  downsampled copy instead of taking many taps.
 - Prefer per-row loops over raw buffers to per-pixel `get_pixel`/`f64`
   math in hot loops, and keep the media paint (`paint_media`) in mind: it
   runs every playback frame.

@@ -789,6 +789,8 @@ fn sample_post(src: &Sources, prim: &Prim, l: V2, ops: &[[f32; 4]]) -> [f32; 4] 
     let mut split: Option<V2> = None;
     let mut sharpen: Option<V2> = None;
     let mut chroma: Option<(f32, V2)> = None;
+    // Pre-blurred copies (offset bits, width, height, texel scale).
+    let (mut sharpen_copy, mut chroma_copy): (Option<[f32; 4]>, Option<[f32; 4]>) = (None, None);
     let mut rim: Option<(V2, [f32; 4])> = None;
     let mut i = start;
     while i < end {
@@ -801,8 +803,14 @@ fn sample_post(src: &Sources, prim: &Prim, l: V2, ops: &[[f32; 4]]) -> [f32; 4] 
             }
             OP_DIRECTIONAL_BLUR => blur = Some([h[2], h[3]]),
             OP_RGB_SPLIT => split = Some([h[2], h[3]]),
-            OP_SHARPEN => sharpen = Some([h[2], h[3]]),
-            OP_CHROMA_BLUR => chroma = Some((h[2], [ops[i + 1][0], ops[i + 1][1]])),
+            OP_SHARPEN => {
+                sharpen = Some([h[2], h[3]]);
+                sharpen_copy = (h[1] as usize >= 2).then(|| ops[i + 1]);
+            }
+            OP_CHROMA_BLUR => {
+                chroma = Some((h[2], [ops[i + 1][0], ops[i + 1][1]]));
+                chroma_copy = (h[1] as usize >= 3).then(|| ops[i + 2]);
+            }
             OP_RIM => rim = Some(([h[2], h[3]], ops[i + 1])),
             _ => {}
         }
@@ -835,15 +843,30 @@ fn sample_post(src: &Sources, prim: &Prim, l: V2, ops: &[[f32; 4]]) -> [f32; 4] 
         let a = c[3].max(r[3]).max(b[3]);
         c = [r[0], c[1], b[2], a];
     }
+    // A pre-blurred copy of the picture, sampled at this texel.
+    let from_copy = |c: [f32; 4], p: V2| -> [f32; 4] {
+        let mut q = *prim;
+        q.kind[1] = 1;
+        q.geom = [c[1], c[2], 1.0, 0.0];
+        q.geom2[0] = c[0];
+        sample_image(src, &q, [p[0] * c[3], p[1] * c[3]])
+    };
     if let Some([sigma, amount]) = sharpen {
         if sigma > 0.0 {
-            let b = soft_blur(src, prim, uv, sigma);
+            let b = match sharpen_copy {
+                Some(c) => from_copy(c, uv),
+                None => soft_blur(src, prim, uv, sigma),
+            };
             c = std::array::from_fn(|j| (c[j] + amount * (c[j] - b[j])).max(0.0));
             c[3] = c[3].min(1.0);
         }
     }
     if let Some((sigma, off)) = chroma {
-        let b = soft_blur(src, prim, [uv[0] + off[0], uv[1] + off[1]], sigma.max(1e-3));
+        let at = [uv[0] + off[0], uv[1] + off[1]];
+        let b = match chroma_copy {
+            Some(c) => from_copy(c, at),
+            None => soft_blur(src, prim, at, sigma.max(1e-3)),
+        };
         if c[3] > 0.0 && b[3] > 0.0 {
             let cs: V3 = [c[0] / c[3], c[1] / c[3], c[2] / c[3]];
             let bs: V3 = [b[0] / b[3], b[1] / b[3], b[2] / b[3]];

@@ -438,12 +438,16 @@ impl Builder<'_> {
     }
 
     /// Encodes post effects for a group whose texel is `f` canvas px.
-    fn program(&mut self, effects: &[EffectState], f: [f64; 2], list: &mut DisplayList) -> (u32, u32) {
+    /// `copies`: for an effect (by index), a pre-blurred copy of the picture
+    /// [offset bits, width, height, texel scale] its op samples once per
+    /// pixel instead of a many-tap blur.
+    fn program(&mut self, effects: &[EffectState], f: [f64; 2], list: &mut DisplayList, copies: &[(usize, [f32; 4])]) -> (u32, u32) {
         use crate::raster::*;
         let start = list.ops.len();
         let k = (self.scale / ((f[0] + f[1]) / 2.0)) as f32; // canvas px → texels
         let col = |c: Color| [c.0[0] as f32, c.0[1] as f32, c.0[2] as f32, c.0[3] as f32];
-        for e in effects {
+        for (index, e) in effects.iter().enumerate() {
+            let copy = copies.iter().find(|(i, _)| *i == index).map(|(_, c)| *c);
             let EffectState::Post(p) = e else { continue };
             let v = p.v.map(|x| x as f32);
             let mut body: Vec<[f32; 4]> = Vec::new();
@@ -487,9 +491,13 @@ impl Builder<'_> {
                 }
                 PostKind::DirectionalBlur => [OP_DIRECTIONAL_BLUR, 0.0, v[0] * k, v[1] * k],
                 PostKind::RgbSplit => [OP_RGB_SPLIT, 0.0, v[0] * k, v[1] * k],
-                PostKind::Sharpen => [OP_SHARPEN, 0.0, (v[0] * k).max(0.0), v[1]],
+                PostKind::Sharpen => {
+                    body.extend(copy);
+                    [OP_SHARPEN, 0.0, (v[0] * k).max(0.0), v[1]]
+                }
                 PostKind::ChromaBlur => {
                     body.push([v[1] * k, v[2] * k, 0.0, 0.0]);
+                    body.extend(copy);
                     [OP_CHROMA_BLUR, 0.0, (v[0] * k).max(0.0), 0.0]
                 }
                 PostKind::Mottle => {
@@ -1291,7 +1299,30 @@ impl Builder<'_> {
                 },
             };
             let mut prim = prim;
-            let (start, len) = self.program(&layer.effects, f, list);
+            // Pre-blurred copies for unsharp and chroma blur: a separable,
+            // downsampled blur of the picture each, sampled once per pixel
+            // (a 17-tap blur per pixel cost most of a frame's finish).
+            let mut copies: Vec<(usize, [f32; 4])> = Vec::new();
+            for (i, e) in layer.effects.iter().enumerate() {
+                let EffectState::Post(p) = e else { continue };
+                if !matches!(p.kind, PostKind::Sharpen | PostKind::ChromaBlur) {
+                    continue;
+                }
+                let sigma = p.v[0] * scale;
+                if sigma < 0.3 {
+                    continue;
+                }
+                let source = Prim { kind: [PRIM_IMAGE, 1, 0, 0], geom: [gw as f32, gh as f32, 1.0, 0.0], geom2: [f32::from_bits(off), 0.0, 0.0, 0.0], ..Default::default() };
+                let Some((source, _)) = with_inverse(source, forward, 1.0) else { continue };
+                // A soft blur loses nothing at lower resolution: keep about
+                // 1.25 texels of sigma (σ 2.5 → half size, σ 5 → a quarter).
+                let copy_factor = 2f64.powf((sigma / 1.25).log2().floor().max(0.0)).min(8.0);
+                let (boff, _, bf, (bw, bh)) = self.reserve(list, pending, vec![Item { prim: source, forward, bounds: [0.0, 0.0, gw as f64, gh as f64] }], rect, sigma, copy_factor, false);
+                // A texel of the picture → texels of the copy.
+                let ratio = ((f[0] + f[1]) / (bf[0] + bf[1])) as f32;
+                copies.push((i, [f32::from_bits(boff), bw as f32, bh as f32, ratio]));
+            }
+            let (start, len) = self.program(&layer.effects, f, list, &copies);
             if len > 0 {
                 prim.paint[2] = f32::from_bits(start);
                 prim.paint[3] = f32::from_bits(len);
