@@ -281,6 +281,8 @@ pub struct ShapeState {
     pub field: Option<FieldState>,
     /// Path: hand-cut edges.
     pub rough: Option<crate::document::Rough>,
+    /// Path: pen marks filling the shape (seeds stepped by boil).
+    pub texture: Vec<crate::document::Texture>,
 }
 
 /// A field shape's evaluated points (layer space) and blend.
@@ -683,6 +685,7 @@ struct CShape {
     path: Option<(Vec<Arc<str>>, Prop<f64>)>,
     field: Option<CField>,
     rough: Option<crate::document::Rough>,
+    texture: Vec<crate::document::Texture>,
 }
 
 struct CField {
@@ -1216,6 +1219,7 @@ impl<'a> Compiler<'a> {
                         }
                     }),
                     rough: s.rough,
+                    texture: s.texture.clone(),
                     path: match (s.shape, &s.d) {
                         (ShapeKind::Path, Some(PathData::Static(v))) => Some((vec![v.svg().into()], Prop::constant(0.0))),
                         (ShapeKind::Path, Some(PathData::Keys(keys))) => {
@@ -2067,6 +2071,7 @@ fn canvas_rect(id: &str, w: f64, h: f64, color: Color) -> LayerState {
             path: None,
             field: None,
             rough: None,
+            texture: Vec::new(),
         }),
         view: None,
     }
@@ -2480,6 +2485,7 @@ fn layer(layers: &[CLayer], i: usize, tc: f64, inherited: Option<Step>, space: &
                 warp_scale: f.warp_scale.at(t).max(1e-3),
             }),
             rough: s.rough.map(|r| if r.boil > 0.0 { crate::document::Rough { seed: r.seed.wrapping_add(((t * r.boil).floor() as i64 as u32).wrapping_mul(104_729)), ..r } } else { r }),
+            texture: s.texture.iter().map(|x| if x.boil > 0.0 { crate::document::Texture { seed: x.seed.wrapping_add(((t * x.boil).floor() as i64 as u32).wrapping_mul(15_485_863)), ..*x } } else { *x }).collect(),
         }),
         CKind::Text(tx) => Content::Text(text_state(tx, t)),
         CKind::Mesh(m) => match &l.rope {

@@ -101,6 +101,14 @@ These held across references and are worth checking first:
   geometric light and shade patches on skin (diagonal splits, trapezoids,
   diamond highlights) read as vector clip art. Keep skin a flat bright tone;
   put the hard two-tone light on sets.
+- **Surfaces carry marks, generated, not placed.** A wall, a roof, a
+  coat or a tree drawn as a flat fill with an outline reads as a diagram;
+  hand-placed marks cost hundreds of coordinates and still look random.
+  Give the shape a `texture` (stone, wood, thatch, fur, hair, cloth,
+  foliage, hatch, stipple, contour) and shade it with a second one at
+  `cover` 0.3–0.5: marks gather in a crescent on the side away from
+  `light`, following the outline, which is what turns a flat shape into a
+  form. Keep one light direction for the whole shot.
 - **Rim light carries the night.** A bright warm edge on every silhouette
   (`rim`) separates the cast from a blue background better than any shading.
 - **Shoot close.** Most frames of a strong short are close-ups and mediums

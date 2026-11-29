@@ -32,6 +32,7 @@ pub mod slang_layer;
 pub mod slang_mesh;
 pub mod space;
 pub mod surface;
+pub mod texture;
 pub mod time;
 pub mod timeref;
 pub mod value;

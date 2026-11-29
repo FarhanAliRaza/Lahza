@@ -140,6 +140,27 @@ straight segments):
             "ink": {"taper": [12, 16], "pressure": 0.45, "wobble": 0.7, "seed": 4}}}
 ```
 
+`texture` fills a path, rect, circle or capsule with pen marks drawn
+from a seed and clipped inside the outline (`inset` px clear of it), over
+the fill and under a path's stroke: `kind` is `stone` (courses, joints,
+cracks, speckle), `wood` (planks, grain, knots), `thatch`, `fur`, `hair`,
+`cloth` (weave), `foliage` (scallops), `hatch` (broken parallel lines),
+`stipple` or `contour` (broken lines following the outline inward,
+`lines` of them). `scale` is the pattern's unit in px (14), `density`
+packs marks closer, `angle` turns the pattern, `width` is the pen (1.6),
+`color` the ink. `cover` below 1 keeps the marks to that share of the
+shape on the side away from `light` (degrees the light comes from: 0
+above, -45 top left), a crescent that follows the outline with a broken
+edge: shading by line. `boil` redraws it per second like ink; `fixed`
+keeps `scale`, `width` and `inset` in output px at any zoom. One texture
+or a list:
+
+```json
+{"id": "wall", "kind": "shape", "shape": "rect", "size": [600, 400], "fill": "#d9c9a0",
+ "texture": [{"kind": "stone", "scale": 18, "seed": 2},
+             {"kind": "hatch", "scale": 10, "angle": -30, "cover": 0.4, "light": -45}]}
+```
+
 A path stroke's colour can run along its length: `gradient` replaces
 `color`; offset 0 is the path's start and 1 its end, measured over the
 full path, so `trim` reveals the colours without sliding them while it

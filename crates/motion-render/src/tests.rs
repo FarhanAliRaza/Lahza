@@ -2138,3 +2138,28 @@ fn rotated_paths_draw_alike_and_split_per_tile() {
     let split = list.prims.iter().filter(|p| p.kind[0] == crate::list::PRIM_SHAPE && p.kind[1] == crate::list::SHAPE_PATH && p.geom2[3] > 0.5).count();
     assert!(split > 4, "a rotated path should be split per tile ({split} pieces)");
 }
+
+#[test]
+fn textures_mark_inside_the_shape_and_shade_away_from_the_light() {
+    // A 200×140 rect at the centre of the 320×180 canvas, white on black,
+    // hatched in black over the half away from a light at the top.
+    let rect = |texture: serde_json::Value| project(json!([
+        {"id": "bg", "kind": "shape", "shape": "rect", "size": [320, 180], "fill": "#000000", "transform": {"position": [160, 90]}},
+        {"id": "r", "kind": "shape", "shape": "rect", "size": [200, 140], "fill": "#ffffff", "transform": {"position": [160, 90]}, "texture": texture}
+    ]));
+    let mut r = cpu();
+    let plain = r.render(&Compiled::new(&rect(json!([]))), 0.0);
+    let marked = r.render(&Compiled::new(&rect(json!({"kind": "hatch", "scale": 10, "width": 2, "color": "#000000", "cover": 0.45, "light": 0}))), 0.0);
+    let dark = |img: &image::RgbaImage, y0: u32, y1: u32| (y0..y1).flat_map(|y| (60..260).map(move |x| (x, y))).filter(|&(x, y)| img.get_pixel(x, y).0[0] < 128).count();
+    // Nothing outside the rect changes.
+    for (x, y, p) in marked.enumerate_pixels() {
+        if !(58..262).contains(&x) || !(18..162).contains(&y) {
+            assert_eq!(p, plain.get_pixel(x, y), "texture spilled at {x},{y}");
+        }
+    }
+    // Marks on the shadow (lower) side, the lit top left clear.
+    let (top, bottom) = (dark(&marked, 22, 60), dark(&marked, 120, 158));
+    assert_eq!(dark(&plain, 22, 158), 0);
+    assert!(bottom > 400, "the shadow side carries marks ({bottom} dark px)");
+    assert!(top < bottom / 10, "the lit side stays clear ({top} against {bottom})");
+}

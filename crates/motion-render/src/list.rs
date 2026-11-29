@@ -1479,17 +1479,22 @@ impl Builder<'_> {
                         prim.paint[0] = w as f32;
                     }
                 }
-                if prim.kind[3] == 0 {
-                    return items;
+                if prim.kind[3] != 0 {
+                    let pad = stroke_w / 2.0;
+                    if let Some((prim, _)) = with_inverse(prim, matrix, layer.opacity) {
+                        let pad_px = pad + prim.inv_x[3] as f64 * 1.5;
+                        items.push(Item {
+                            prim,
+                            forward: matrix,
+                            bounds: [-bounds_half.0 - pad_px, -bounds_half.1 - pad_px, bounds_half.0 + pad_px, bounds_half.1 + pad_px],
+                        });
+                    }
                 }
-                let pad = stroke_w / 2.0;
-                if let Some((prim, _)) = with_inverse(prim, matrix, layer.opacity) {
-                    let pad_px = pad + prim.inv_x[3] as f64 * 1.5;
-                    items.push(Item {
-                        prim,
-                        forward: matrix,
-                        bounds: [-bounds_half.0 - pad_px, -bounds_half.1 - pad_px, bounds_half.0 + pad_px, bounds_half.1 + pad_px],
-                    });
+                // Texture marks over a rect, circle or capsule.
+                if !s.texture.is_empty() {
+                    if let Some(outline) = primitive_outline(s, path::tolerance(matrix.max_scale())) {
+                        items.extend(texture_items(&outline, &s.texture, matrix, layer.opacity, blend, stops, segments));
+                    }
                 }
             }
             Content::Text(text) => {
@@ -2081,7 +2086,7 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
         Some(r) => path::roughen(&subpaths, r, tolerance),
         None => subpaths,
     };
-    let mut add = |prim: Prim, bounds: [f64; 4], pad: f64, forward: Proj| {
+    let add = |items: &mut Vec<Item>, prim: Prim, bounds: [f64; 4], pad: f64, forward: Proj| {
         if let Some((prim, _)) = with_inverse(prim, forward, opacity) {
             let pad = pad + prim.inv_x[3] as f64 * 1.5;
             items.push(Item { prim, forward, bounds: [bounds[0] - pad, bounds[1] - pad, bounds[2] + pad, bounds[3] + pad] });
@@ -2101,8 +2106,9 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
         let (first, count, b) = push_segments(&lines, true, segments);
         let mut prim = Prim { kind: [PRIM_SHAPE, SHAPE_PATH, blend, FLAG_FILL], geom2: [f32::from_bits(first), f32::from_bits(count), 0.0, 0.0], ..Default::default() };
         set_fill(&mut prim, fill, stops, b);
-        add(prim, b, 0.0, forward);
+        add(&mut items, prim, b, 0.0, forward);
     }
+    items.extend(texture_items(&subpaths, &s.texture, matrix, opacity, blend, stops, segments));
     if let Some((color, width)) = s.stroke {
         let (t0, t1) = (s.trim.x().clamp(0.0, 1.0), s.trim.y().clamp(0.0, 1.0));
         // Feathers fade along the path's length (every subpath, any curve):
@@ -2142,7 +2148,7 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
                         (Some(c), Some(a)) => set_along(&mut prim, c, a, stops),
                         _ => set_fill(&mut prim, &PaintState::Solid(color), stops, b),
                     }
-                    add(prim, b, 0.0, forward);
+                    add(&mut items, prim, b, 0.0, forward);
                 }
                 return items;
             }
@@ -2160,11 +2166,114 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
                     push_params(&measured, segments);
                     set_along(&mut prim, (first, count), a, stops);
                 }
-                add(prim, b, width / 2.0, matrix);
+                add(&mut items, prim, b, width / 2.0, matrix);
             }
         }
     }
     items
+}
+
+/// A shape's texture marks as filled paths, over the shape (`subpaths`
+/// are its outline in layer units). Rotated layers are baked to canvas
+/// space like solid paths, so the marks split per tile.
+fn texture_items(subpaths: &[path::Poly], textures: &[lahza_motion_core::document::Texture], matrix: Proj, opacity: f64, blend: u32, stops: &mut Vec<[f32; 4]>, segments: &mut Vec<[f32; 4]>) -> Vec<Item> {
+    let mut items = Vec::new();
+    if textures.is_empty() {
+        return items;
+    }
+    let tolerance = path::tolerance(matrix.max_scale());
+    let rotated = matrix.is_affine() && (matrix.0[1].abs() > 1e-12 || matrix.0[3].abs() > 1e-12);
+    for tex in textures {
+        let outline = texture_outline(subpaths, tex, matrix.max_scale(), tolerance);
+        if outline.is_empty() {
+            continue;
+        }
+        let (outline, forward) = if rotated { (outline.into_iter().map(|l| l.into_iter().map(|(x, y)| matrix.apply(x, y)).collect()).collect(), Proj::IDENTITY) } else { (outline, matrix) };
+        let (first, count, b) = push_segments(&outline, true, segments);
+        if count == 0 {
+            continue;
+        }
+        let mut prim = Prim { kind: [PRIM_SHAPE, SHAPE_PATH, blend, FLAG_FILL], geom2: [f32::from_bits(first), f32::from_bits(count), 0.0, 0.0], ..Default::default() };
+        set_fill(&mut prim, &PaintState::Solid(tex.color), stops, b);
+        if let Some((prim, _)) = with_inverse(prim, forward, opacity) {
+            let pad = prim.inv_x[3] as f64 * 1.5;
+            items.push(Item { prim, forward, bounds: [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad] });
+        }
+    }
+    items
+}
+
+/// The outline of a primitive shape (rect, circle, capsule) in layer
+/// units, for its texture.
+fn primitive_outline(s: &ShapeState, tolerance: f64) -> Option<Vec<path::Poly>> {
+    let (hw, hh) = (s.size.x() / 2.0, s.size.y() / 2.0);
+    let ellipse = |cx: f64, cy: f64, rx: f64, ry: f64, a0: f64, a1: f64, out: &mut Vec<(f64, f64)>| {
+        let n = (((rx.max(ry) / tolerance.max(1e-3)).sqrt() * 2.0 * (a1 - a0).abs()).ceil() as usize).clamp(4, 256);
+        out.extend((0..=n).map(|i| { let a = a0 + (a1 - a0) * i as f64 / n as f64; (cx + rx * a.cos(), cy + ry * a.sin()) }));
+    };
+    let mut pts = Vec::new();
+    use std::f64::consts::{FRAC_PI_2, PI};
+    match s.shape {
+        ShapeKind::Circle => ellipse(0.0, 0.0, hw, hh, 0.0, 2.0 * PI, &mut pts),
+        ShapeKind::Rect => {
+            let r = s.radius.clamp(0.0, hw.min(hh));
+            if r <= 0.0 {
+                pts = vec![(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+            } else {
+                ellipse(hw - r, -hh + r, r, r, -FRAC_PI_2, 0.0, &mut pts);
+                ellipse(hw - r, hh - r, r, r, 0.0, FRAC_PI_2, &mut pts);
+                ellipse(-hw + r, hh - r, r, r, FRAC_PI_2, PI, &mut pts);
+                ellipse(-hw + r, -hh + r, r, r, PI, 1.5 * PI, &mut pts);
+            }
+        }
+        ShapeKind::Capsule => {
+            let r = hw.min(hh);
+            if hw >= hh {
+                ellipse(hw - r, 0.0, r, r, -FRAC_PI_2, FRAC_PI_2, &mut pts);
+                ellipse(-hw + r, 0.0, r, r, FRAC_PI_2, 1.5 * PI, &mut pts);
+            } else {
+                ellipse(0.0, hh - r, r, r, 0.0, PI, &mut pts);
+                ellipse(0.0, -hh + r, r, r, PI, 2.0 * PI, &mut pts);
+            }
+        }
+        _ => return None,
+    }
+    Some(vec![(pts, true)])
+}
+
+/// A texture's marks inked into closed outlines (layer units), all wound
+/// the same way so overlapping marks stay filled under non-zero winding.
+fn texture_outline(subpaths: &[path::Poly], tex: &lahza_motion_core::document::Texture, scale: f64, tolerance: f64) -> Vec<Vec<(f64, f64)>> {
+    let k = if tex.fixed { 1.0 / scale.max(1e-6) } else { 1.0 };
+    let tex = lahza_motion_core::document::Texture { scale: tex.scale * k, width: tex.width * k, inset: tex.inset * k, ..*tex };
+    if tex.width <= 0.0 || tex.color.0[3] <= 0.0 {
+        return Vec::new();
+    }
+    let marks = lahza_motion_core::texture::marks(subpaths, &tex);
+    let ink = lahza_motion_core::document::Ink {
+        taper: [tex.width * 2.5, tex.width * 2.5],
+        pressure: 0.35,
+        pressure_scale: tex.scale * 1.5,
+        wobble: tex.width * 0.25,
+        wobble_scale: tex.scale,
+        seed: tex.seed,
+        fixed: false,
+        boil: 0.0,
+    };
+    let mut out = path::ink_outline(&marks.strokes, tex.width, &ink, tolerance);
+    for ((x, y), r) in marks.dots {
+        let r = r * tex.width;
+        let n = ((r / tolerance.max(1e-3)).sqrt() * 3.0).clamp(6.0, 16.0) as usize;
+        out.push((0..n).map(|i| { let a = std::f64::consts::TAU * i as f64 / n as f64; (x + r * a.cos(), y + r * a.sin()) }).collect());
+    }
+    for poly in &mut out {
+        let n = poly.len();
+        let area: f64 = (0..n).map(|i| { let (a, b) = (poly[i], poly[(i + 1) % n]); a.0 * b.1 - b.0 * a.1 }).sum();
+        if area < 0.0 {
+            poly.reverse();
+        }
+    }
+    out
 }
 
 /// Appends [u0, u1, 0, 0] for each segment of `measured`, in the order

@@ -296,7 +296,7 @@ pub fn noise1(x: f64, seed: u32, period: i64) -> f64 {
 
 /// `line` with extra points so no segment is longer than `step`, and each
 /// point's arc length.
-fn densify(line: &[Pt], step: f64) -> (Vec<Pt>, Vec<f64>) {
+pub(crate) fn densify(line: &[Pt], step: f64) -> (Vec<Pt>, Vec<f64>) {
     let mut pts = Vec::with_capacity(line.len());
     let mut s = Vec::with_capacity(line.len());
     let mut acc = 0.0;

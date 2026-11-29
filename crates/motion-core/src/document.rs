@@ -1254,6 +1254,11 @@ pub struct ShapeLayer {
     /// Path: hand-cut edges (the outline jittered by seeded noise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rough: Option<Rough>,
+    /// Path: pen marks filling the shape (stone, wood, thatch, fur, hair,
+    /// cloth, foliage, hatch, stipple, contour), clipped to its outline.
+    /// One texture or a list (drawn in order, over the fill).
+    #[serde(default, deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
+    pub texture: Vec<Texture>,
 }
 
 /// One coloured point of a field shape (layer space, like `d`).
@@ -1671,6 +1676,112 @@ pub struct Rough {
     /// Edge boil: recut this many times a second (0 holds it).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub boil: f64,
+}
+
+/// What a texture's marks depict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureKind {
+    /// Broken parallel lines along `angle` (shade).
+    Hatch,
+    /// Dots.
+    Stipple,
+    /// Courses of blocks: bed lines, staggered joints, cracks, speckle.
+    Stone,
+    /// Planks along `angle`: seams, grain strokes, knots.
+    Wood,
+    /// Rows of short near-upright strokes, offset row to row.
+    Thatch,
+    /// Like thatch, with each tuft bent its own way.
+    Fur,
+    /// Long wavy strands along `angle`.
+    Hair,
+    /// Basket weave: short strokes alternating across and along.
+    Cloth,
+    /// Clustered scallops.
+    Foliage,
+    /// Broken lines following the outline inward (`lines` of them): the
+    /// form reads as turning away at its edges.
+    Contour,
+}
+
+/// Pen marks filling a path shape. Marks live in the shape's own units
+/// (they move and scale with it) unless `fixed`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Texture {
+    pub kind: TextureKind,
+    #[serde(default = "texture_color")]
+    pub color: Color,
+    /// px: the size of one unit of the pattern (a block's height is about
+    /// 1.2 of it, a hatch gap 0.5).
+    #[serde(default = "texture_scale")]
+    pub scale: f64,
+    /// Marks per unit: 2 packs them twice as close.
+    #[serde(default = "one_f64", skip_serializing_if = "is_one_f64")]
+    pub density: f64,
+    /// Degrees the pattern turns (0: courses and hatching run across).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub angle: f64,
+    /// The pen's width in px.
+    #[serde(default = "texture_width")]
+    pub width: f64,
+    /// px kept clear inside the outline.
+    #[serde(default = "texture_inset")]
+    pub inset: f64,
+    /// Contour: how many lines.
+    #[serde(default = "texture_lines")]
+    pub lines: u32,
+    /// How much of the shape the marks cover, from the side away from the
+    /// light (1 all of it, 0.4 the shadow side only): shading that follows
+    /// the form. The edge between marked and clear is broken, like a hand's.
+    #[serde(default = "one_f64", skip_serializing_if = "is_one_f64")]
+    pub cover: f64,
+    /// Degrees the light comes from for `cover` (0 from above, 90 from the
+    /// right, -45 the top left).
+    #[serde(default = "texture_light")]
+    pub light: f64,
+    #[serde(default)]
+    pub seed: u32,
+    /// Redraw (a new seed) this many times a second, like the ink boil.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub boil: f64,
+    /// `scale`, `width` and `inset` in output px whatever the layer's scale
+    /// or the camera's zoom (marks keep their density on screen).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
+}
+
+fn texture_color() -> Color {
+    Color([0.0, 0.0, 0.0, 1.0])
+}
+fn texture_scale() -> f64 {
+    14.0
+}
+fn texture_width() -> f64 {
+    1.6
+}
+fn texture_inset() -> f64 {
+    3.0
+}
+fn texture_light() -> f64 {
+    -45.0
+}
+fn texture_lines() -> u32 {
+    3
+}
+
+fn one_or_many<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany<T> {
+        Many(Vec<T>),
+        One(T),
+    }
+    Ok(match OneOrMany::<T>::deserialize(d)? {
+        OneOrMany::Many(v) => v,
+        OneOrMany::One(v) => vec![v],
+    })
 }
 
 fn rough_amount() -> f64 {

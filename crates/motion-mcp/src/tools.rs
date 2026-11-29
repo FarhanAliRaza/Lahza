@@ -1769,12 +1769,11 @@ impl Toolbox {
         let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(8).clamp(1, 16) as u32;
         let mut cells: Vec<(String, image::RgbaImage)> = Vec::new();
         let mut series: Vec<f64> = Vec::new();
-        let mut fps_used = 30.0;
-        let mut t_from = 0.0;
+        let t_from: f64;
         if let Some(video) = get_str(args, "video") {
             let video = self.input_file(video);
             let info = crate::measure::probe(&video)?;
-            fps_used = info.fps.max(1.0);
+            let fps_used = info.fps.max(1.0);
             // On the frame grid, so consecutive tiles are consecutive frames.
             t_from = (get_f64(args, "from").unwrap_or(0.0) * fps_used).round() / fps_used;
             let times: Vec<f64> = (0..count).map(|k| t_from + (k as i64 * every) as f64 / fps_used).collect();
@@ -1786,7 +1785,6 @@ impl Toolbox {
             let dir = self.dir(args)?;
             let compiled = self.compiled(&dir);
             let fps = compiled.fps();
-            fps_used = fps.as_f64();
             let from = match args.get("from") {
                 Some(v) => self.resolve_time(&dir, v)?.1,
                 None => 0.0,
