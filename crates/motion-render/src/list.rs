@@ -2256,14 +2256,17 @@ fn texture_items(subpaths: &[path::Poly], textures: &[lahza_motion_core::documen
     if textures.is_empty() {
         return items;
     }
-    let tolerance = path::tolerance(matrix.max_scale());
+    // Marks are made at the layer's scale to an eighth of an octave, so a
+    // camera push reuses them (`TEXTURE_CACHE`) instead of making new ones.
+    let scale = 2f64.powf((matrix.max_scale().max(1e-6).log2() * 8.0).round() / 8.0);
+    let tolerance = path::tolerance(scale);
     let rotated = matrix.is_affine() && (matrix.0[1].abs() > 1e-12 || matrix.0[3].abs() > 1e-12);
     for tex in textures {
-        let outline = texture_outline(subpaths, tex, matrix.max_scale(), tolerance);
+        let outline = texture_cached(subpaths, tex, scale, tolerance);
         if outline.is_empty() {
             continue;
         }
-        let (outline, forward) = if rotated { (outline.into_iter().map(|l| l.into_iter().map(|(x, y)| matrix.apply(x, y)).collect()).collect(), Proj::IDENTITY) } else { (outline, matrix) };
+        let (outline, forward): (Vec<Vec<(f64, f64)>>, Proj) = if rotated { (outline.iter().map(|l| l.iter().map(|&(x, y)| matrix.apply(x, y)).collect()).collect(), Proj::IDENTITY) } else { ((*outline).clone(), matrix) };
         let (first, count, b) = push_segments(&outline, true, segments);
         if count == 0 {
             continue;
@@ -2318,6 +2321,45 @@ fn primitive_outline(s: &ShapeState, tolerance: f64) -> Option<Vec<path::Poly>> 
 
 /// A texture's marks inked into closed outlines (layer units), all wound
 /// the same way so overlapping marks stay filled under non-zero winding.
+thread_local! {
+    /// Inked texture marks by what made them (outline, texture, scale):
+    /// a held or looping-boil texture is made once. Cleared when it holds
+    /// more than `TEXTURE_CACHE_POINTS` points.
+    static TEXTURE_CACHE: std::cell::RefCell<(std::collections::HashMap<u64, std::sync::Arc<Vec<Vec<(f64, f64)>>>>, usize)> = Default::default();
+}
+const TEXTURE_CACHE_POINTS: usize = 12_000_000;
+
+fn texture_cached(subpaths: &[path::Poly], tex: &lahza_motion_core::document::Texture, scale: f64, tolerance: f64) -> std::sync::Arc<Vec<Vec<(f64, f64)>>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (pts, closed) in subpaths {
+        closed.hash(&mut h);
+        pts.len().hash(&mut h);
+        for (x, y) in pts {
+            x.to_bits().hash(&mut h);
+            y.to_bits().hash(&mut h);
+        }
+    }
+    format!("{tex:?}").hash(&mut h);
+    scale.to_bits().hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = TEXTURE_CACHE.with(|c| c.borrow().0.get(&key).cloned()) {
+        return hit;
+    }
+    let made = std::sync::Arc::new(texture_outline(subpaths, tex, scale, tolerance));
+    let points: usize = made.iter().map(Vec::len).sum();
+    TEXTURE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.1 + points > TEXTURE_CACHE_POINTS {
+            c.0.clear();
+            c.1 = 0;
+        }
+        c.1 += points;
+        c.0.insert(key, made.clone());
+    });
+    made
+}
+
 fn texture_outline(subpaths: &[path::Poly], tex: &lahza_motion_core::document::Texture, scale: f64, tolerance: f64) -> Vec<Vec<(f64, f64)>> {
     let k = if tex.fixed { 1.0 / scale.max(1e-6) } else { 1.0 };
     let tex = lahza_motion_core::document::Texture { scale: tex.scale * k, width: tex.width * k, inset: tex.inset * k, ..*tex };
@@ -2336,7 +2378,8 @@ fn texture_outline(subpaths: &[path::Poly], tex: &lahza_motion_core::document::T
         boil: 0.0,
         cycle: 0,
     };
-    let mut out = ink_wound(&marks.strokes, tex.width, &ink, tolerance);
+    // Short marks need no fine steps: a coarser outline, far fewer segments.
+    let mut out = ink_wound(&marks.strokes, tex.width, &ink, tolerance.max(tex.width * 0.6));
     for ((x, y), r) in marks.dots {
         let r = r * tex.width;
         let n = ((r / tolerance.max(1e-3)).sqrt() * 3.0).clamp(6.0, 16.0) as usize;

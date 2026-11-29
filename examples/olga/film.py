@@ -168,6 +168,7 @@ def find(layer, id):
 
 
 NOW = (0.0, 1.0)  # the shot being built (t0, t1): extras and beats use it
+NOW_SID = ""     # and its id (action shots act on twos)
 
 
 def beat_keys(t0, t1, amp, seed, every=(0.35, 0.55), shape=None):
@@ -198,31 +199,61 @@ def beat_wrap(layer, id, t0, t1, rot_amp=0.0, bob_amp=0.0, seed=0):
     return layer
 
 
-def act(rig, head=None, body=None, rot=None, sway=1.5, bob=3.0, seed=0, flip=False, scale=1.0, t0=None, t1=None):
-    """Head rotation keys, whole-body position/rotation keys and a breathing
-    sway on a built rig, plus acting beats every 0.35–0.55 s."""
+def _at(keys, t):
+    """A key list's value at t (the latest key at or before it)."""
+    v = keys[0][1]
+    for k in keys:
+        if k[0] <= t + 1e-6:
+            v = k[1]
+    return v
+
+
+def act(rig, head=None, body=None, rot=None, sway=1.5, bob=3.0, seed=0, flip=False, scale=1.0, t0=None, t1=None,
+        arm_l=None, arm_r=None, springs=(), on="ones"):
+    """A built rig as an engine `character`: its head and arm keys become
+    named poses played at their cues (on twos in action shots), springs
+    swing what hangs (Olga's kolty) behind the head's turns, the body
+    breathes; small acting beats stay inside the drawing. Whole-body
+    moves stay on the character's own transform."""
     id = rig["id"]
     t0, t1 = (t0, t1) if t0 is not None else NOW
     h = find(rig, f"{id}-head")
     if h:
         beat_wrap(h, f"{id}-headbeat", t0, t1, rot_amp=4.0, seed=seed + 11)
+    body_part = f"{id}-body"
     beat_wrap(rig, f"{id}-bodybeat", t0, t1, bob_amp=7.0, seed=seed + 12)
-    if h:
-        base = ks(head) if head else {"base": 0}
-        base["add"] = [{"type": "wiggle", "hz": 0.7, "amp": sway, "seed": seed + 1}]
-        h["transform"]["rotation"] = base
+    tracks = {f"{id}-head": head, f"{id}-arm-1": arm_l, f"{id}-arm1": arm_r}
+    tracks = {k: v for k, v in tracks.items() if v}
+    times = sorted({round(k[0], 3) for v in tracks.values() for k in v})
+    poses, cues = {}, []
+    for n, tt in enumerate(times):
+        poses[f"p{n}"] = {part: {"rotation": round(_at(v, tt), 2)} for part, v in tracks.items()}
+        ease = next((k[2] for v in tracks.values() for k in v if round(k[0], 3) == tt and len(k) > 2), "pop")
+        cues.append({"at": tt, "pose": f"p{n}", "dur": "6f", "ease": ease})
+    params = {"views": {"front": rig["layers"]}, "on": on, "until": round(t1 + 1, 2),
+              "breathe": {"part": body_part, "amount": 0.008, "period": 3.4}}
+    if cues:
+        params["poses"], params["act"] = poses, cues
+        # A cue at the shot's start holds the first pose until the next.
+        if cues[0]["at"] > t0:
+            poses["p_in"] = {part: {"rotation": round(v[0][1], 2)} for part, v in tracks.items()}
+            cues.insert(0, {"at": round(t0, 3), "pose": "p_in", "dur": "1f"})
+    if springs:
+        params["springs"] = [{"part": p_, "follow": f"{id}-head", "stiffness": 70, "damping": 5} for p_ in springs]
     pos = rig["transform"]["position"]
     if body:
         pk = ks([(tt, r2((pos[0] + dx, pos[1] + dy))) + tuple(rest) for tt, (dx, dy), *rest in body])
     else:
         pk = {"base": pos}
     pk["add"] = [{"type": "wiggle", "hz": 0.5, "amp": bob, "seed": seed + 2}]
-    rig["transform"]["position"] = pk
+    tr = {"position": pk}
     if rot:
-        rig["transform"]["rotation"] = ks(rot)
+        tr["rotation"] = ks(rot)
     if flip or scale != 1:
-        rig["transform"]["scale"] = [-scale if flip else scale, scale]
-    return rig
+        tr["scale"] = [-scale if flip else scale, scale]
+    elif "scale" in rig["transform"]:
+        tr["scale"] = rig["transform"]["scale"]
+    return {"id": id, "kind": "component", "component": "character", "params": params, "transform": tr}
 
 
 # ------------------------------------------------------------------ shots ----
@@ -244,21 +275,24 @@ def build_times():
 
 
 def olga_rig(id, pos, scale, t0, t1, beats, arm_l=None, arm_r=None, hand_l="rest", hand_r="rest", head=None, body=None, rot=None, flip=False, seed=0):
-    r = cast.olga(id, pos, 1.0, mood_keys=mood_track(t0, t1, beats), arm_l=ks(arm_l) if arm_l else None, arm_r=ks(arm_r) if arm_r else None,
+    r = cast.olga(id, pos, 1.0, mood_keys=mood_track(t0, t1, beats),
                   hand_l=hand_l, hand_r=hand_r)
-    return act(r, head, body, rot, seed=seed, flip=flip, scale=scale, t0=t0, t1=t1)
+    return act(r, head, body, rot, seed=seed, flip=flip, scale=scale, t0=t0, t1=t1, arm_l=arm_l, arm_r=arm_r,
+               springs=[f"{id}-kolt-1", f"{id}-kolt1"], on="twos" if NOW_SID in TWOS else "ones")
 
 
 def envoy_rig(id, pos, scale, t0, t1, beats, arm_l=None, arm_r=None, hand_l="fist", hand_r="fist", head=None, body=None, rot=None, flip=False, seed=0, tunic=RED):
-    r = cast.envoy(id, pos, 1.0, mood_keys=mood_track(t0, t1, beats), arm_l=ks(arm_l) if arm_l else None, arm_r=ks(arm_r) if arm_r else None,
+    r = cast.envoy(id, pos, 1.0, mood_keys=mood_track(t0, t1, beats),
                    hand_l=hand_l, hand_r=hand_r, tunic=tunic)
-    return act(r, head, body, rot, seed=seed, flip=flip, scale=scale, t0=t0, t1=t1)
+    return act(r, head, body, rot, seed=seed, flip=flip, scale=scale, t0=t0, t1=t1, arm_l=arm_l, arm_r=arm_r,
+               on="twos" if NOW_SID in TWOS else "ones")
 
 
 def igor_rig(id, pos, scale, t0, t1, beats, arm_l=None, arm_r=None, hand_l="fist", hand_r="open", head=None, body=None, rot=None, flip=False, seed=0):
-    r = cast.igor(id, pos, 1.0, mood_keys=mood_track(t0, t1, beats), arm_l=ks(arm_l) if arm_l else None, arm_r=ks(arm_r) if arm_r else None,
+    r = cast.igor(id, pos, 1.0, mood_keys=mood_track(t0, t1, beats),
                   hand_l=hand_l, hand_r=hand_r)
-    return act(r, head, body, rot, seed=seed, flip=flip, scale=scale, t0=t0, t1=t1)
+    return act(r, head, body, rot, seed=seed, flip=flip, scale=scale, t0=t0, t1=t1, arm_l=arm_l, arm_r=arm_r,
+               on="twos" if NOW_SID in TWOS else "ones")
 
 
 def extra(kind, id, pos, scale=1.0, flip=False, mood="neutral", bob=4, seed=0, **kw):
@@ -939,6 +973,13 @@ def stage(s, spec, k):
         cam_comp(f"{sid}-front", world.get("front", []) if spec.get("pit") else [], DEPTH["mid"], c, blur * 0.8),
         cam_comp(f"{sid}-fore", world["fore"] + spec.get("fore_extra", []), DEPTH["fore"], c),
     ]
+    # Depth layers with nothing keyed inside are drawn once per boil
+    # drawing and reused while the camera moves over them.
+    for l in layers:
+        if l["id"].endswith(("-sky", "-back", "-set", "-front", "-fore")) and l["layers"]:
+            inside = json.dumps(l["layers"])
+            if '"keys"' not in inside and '"add"' not in inside:
+                l["cache"] = True
     if spec.get("screen_extra"):
         layers.append(screen(f"{sid}-scr", spec["screen_extra"], t0, t1))
     root = {"id": sid, "kind": "comp", "layers": layers, "transform": {}}
@@ -1051,8 +1092,8 @@ def build():
     shots = []
     sfx = []
     for k, s in enumerate(SHOTS):
-        global NOW
-        NOW = (s["t0"], s["t1"])
+        global NOW, NOW_SID
+        NOW, NOW_SID = (s["t0"], s["t1"]), s["sid"]
         spec = s["fn"](s)
         s["cap_y"] = spec.get("cap_y", 1540)
         shots.append(stage(s, spec, k))

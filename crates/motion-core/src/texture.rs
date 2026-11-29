@@ -40,36 +40,61 @@ impl Rng {
 }
 
 /// The filled region: closed outlines (non-zero winding) and their box.
+/// Edges are kept in horizontal bands so a point's winding looks only at
+/// the edges crossing its band (outlines here have hundreds of points and
+/// a texture asks millions of times).
 struct Region<'a> {
     polys: Vec<&'a [Pt]>,
     bbox: [f64; 4],
     inset: f64,
     /// `cover` < 1: (centre, unit vector toward the shadow, depth along it / 2, cover, seed, break-up cell).
     shade: Option<(Pt, Pt, f64, f64, u32, f64)>,
+    /// Per band: the edges (a, b) whose y-range meets it.
+    bands: Vec<Vec<(Pt, Pt)>>,
+    band_h: f64,
 }
 
 impl<'a> Region<'a> {
     fn new(subpaths: &'a [Poly], inset: f64) -> Self {
         let polys: Vec<&[Pt]> = subpaths.iter().map(|(p, _)| p.as_slice()).filter(|p| p.len() >= 3).collect();
         let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut edges = 0;
         for p in &polys {
+            edges += p.len();
             for &(x, y) in p.iter() {
                 b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
             }
         }
-        Region { polys, bbox: b, inset, shade: None }
+        let n = ((edges as f64).sqrt() * 2.0).clamp(1.0, 512.0) as usize;
+        let band_h = ((b[3] - b[1]) / n as f64).max(1e-6);
+        let mut bands = vec![Vec::new(); if b[0].is_finite() { n } else { 0 }];
+        for p in &polys {
+            let m = p.len();
+            for i in 0..m {
+                let (a, c) = (p[i], p[(i + 1) % m]);
+                if a.1 == c.1 {
+                    continue;
+                }
+                let (lo, hi) = (a.1.min(c.1), a.1.max(c.1));
+                let (k0, k1) = (((lo - b[1]) / band_h).floor().max(0.0) as usize, (((hi - b[1]) / band_h).floor() as usize).min(n - 1));
+                for band in bands.iter_mut().take(k1 + 1).skip(k0) {
+                    band.push((a, c));
+                }
+            }
+        }
+        Region { polys, bbox: b, inset, shade: None, bands, band_h }
     }
     fn winding(&self, (x, y): Pt) -> i32 {
+        if y < self.bbox[1] || y > self.bbox[3] || x > self.bbox[2] || self.bands.is_empty() {
+            return 0;
+        }
+        let k = (((y - self.bbox[1]) / self.band_h).floor() as usize).min(self.bands.len() - 1);
         let mut w = 0;
-        for p in &self.polys {
-            let n = p.len();
-            for i in 0..n {
-                let (a, b) = (p[i], p[(i + 1) % n]);
-                if (a.1 <= y) != (b.1 <= y) {
-                    let cx = a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0);
-                    if cx > x {
-                        w += if b.1 > a.1 { 1 } else { -1 };
-                    }
+        for &(a, b) in &self.bands[k] {
+            if (a.1 <= y) != (b.1 <= y) {
+                let cx = a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0);
+                if cx > x {
+                    w += if b.1 > a.1 { 1 } else { -1 };
                 }
             }
         }
@@ -96,6 +121,12 @@ impl<'a> Region<'a> {
     }
     /// The parts of a polyline inside the region (sampled every `step`).
     fn clip(&self, line: &[Pt], step: f64, out: &mut Vec<Vec<Pt>>) {
+        // A short mark inside at its ends and middle is kept whole.
+        let len: f64 = line.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+        if len <= step * 8.0 && line.len() >= 2 && self.holds(line[0]) && self.holds(line[line.len() - 1]) && self.holds(line[line.len() / 2]) {
+            out.push(line.to_vec());
+            return;
+        }
         let mut run: Vec<Pt> = Vec::new();
         for w in line.windows(2) {
             let l = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();

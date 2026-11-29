@@ -49,10 +49,12 @@ def seed_of(name):
 
 
 BOIL = 12  # every line is redrawn 12 times a second (on twos), like inked cels
+CYCLE = 3  # through three drawings in a loop, as an animator traces a held cel
+LIGHT_DAY, LIGHT_NIGHT = -40, 50  # where the key light comes from (degrees, 0 = above)
 
 
 def _ink(w, seed, taper=None, pressure=0.4, wobble=0.6, fixed=True):
-    ink = {"pressure": pressure, "wobble": wobble, "seed": seed, "fixed": fixed, "boil": BOIL}
+    ink = {"pressure": pressure, "wobble": wobble, "seed": seed, "fixed": fixed, "boil": BOIL, "cycle": CYCLE}
     if taper is not None:
         ink["taper"] = list(taper)
     return ink
@@ -77,11 +79,33 @@ def shape(id, pts, fill=None, w=3.6, color=INK, closed=True, smooth=None, rough=
         layer["stroke"] = {"color": color, "width": w,
                            "ink": _ink(w, s, taper if taper is not None else ([0, 0] if closed else None), pressure, wobble)}
     if rough:
-        layer["rough"] = {"amount": rough, "scale": 22, "seed": s, "boil": BOIL}
+        layer["rough"] = {"amount": rough, "scale": 22, "seed": s, "boil": BOIL, "cycle": CYCLE}
     if opacity is not None:
         layer.setdefault("transform", {})["opacity"] = opacity
     layer.update(extra)
     return layer
+
+
+def tex(kind, scale=14, color=None, cover=1.0, light=LIGHT_DAY, angle=0, width=1.6, density=1.0, inset=4, lines=3, seed=0):
+    """A texture fill (engine `texture`): pen marks inside the shape, at a
+    constant density on screen, boiling with the line. `cover` < 1 keeps
+    them to the side away from `light`: shading by line."""
+    t = {"kind": kind, "scale": scale, "color": color or FINE, "width": width, "inset": inset,
+         "seed": seed, "boil": BOIL, "cycle": CYCLE, "fixed": True}
+    if cover < 1:
+        t["cover"], t["light"] = cover, light
+    if angle:
+        t["angle"] = angle
+    if density != 1:
+        t["density"] = density
+    if kind == "contour":
+        t["lines"] = lines
+    return t
+
+
+def shade(cover=0.45, light=LIGHT_DAY, scale=9, color=None, angle=-35, seed=0):
+    """Hatching on the shadow side of a form."""
+    return tex("hatch", scale, color, cover, light, angle, width=1.5, seed=seed)
 
 
 def line(id, pts, w=3.6, color=INK, taper=(10, 10), pressure=0.45, wobble=0.6, smooth=1.0, **extra):

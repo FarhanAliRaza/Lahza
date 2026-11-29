@@ -82,7 +82,19 @@ def olga_face_pts(jaw=0.0):
 OLGA_MOODS = ["neutral", "blink", "smug", "anger", "shock", "grief"]
 
 
-def olga_head(id, mood="neutral"):
+def kolt(id, s):
+    """A temple ring (kolt): a chain from the band and a gold crescent
+    pendant, hung at the chain's top so it can swing."""
+    x = s * 108
+    L = [line(f"{id}-chain", [(x, -232), (x + s * 3, -204), (x + s * 2, -180)], w=2.2, taper=(2, 2))]
+    lun = [(x - 24, -180), (x, -172), (x + 24, -180), (x + 22, -158), (x + 9, -141), (x, -137), (x - 9, -141), (x - 22, -158)]
+    L.append(shape(f"{id}-lun", lun, GOLD, w=2.8, rough=0.4))
+    L.append(polys(f"{id}-sh", [[(x + 4, -174), (x + 22, -178), (x + 20, -158), (x + 8, -143)]], GOLD_DK))
+    L.append(dots(f"{id}-gran", [(x - 13, -163), (x - 5, -155), (x + 4, -155), (x + 12, -163), (x, -147)], r=1.9, color=RED_DK))
+    return comp(id, L, pos=(x, -232), anchor=(x, -232))
+
+
+def olga_head(id, mood="neutral", kolty=True):
     jaw = 0.75 if mood == "shock" else 0.0
     j = jaw * 34
     face = olga_face_pts(jaw)
@@ -91,7 +103,7 @@ def olga_head(id, mood="neutral"):
     veil = [(0, -316), (64, -306), (108, -270), (124, -214), (128, -150), (138, -80), (160, -10), (196, 52), (226, 100),
             (150, 112), (60, 96), (0, 100), (-60, 96), (-150, 112), (-226, 100), (-196, 52), (-160, -10), (-138, -80),
             (-128, -150), (-124, -214), (-108, -270), (-64, -306)]
-    L.append(shape(f"{id}-veil", veil, CREAM, w=4.0))
+    L.append(shape(f"{id}-veil", veil, CREAM, w=4.0, texture=tex("contour", 9, FINE, 0.6, lines=3, width=1.4)))
     L += matted(f"{id}-veilsh", [light_split(f"{id}-veilsh-s", 30, -330, 120, color=CREAM_DK)], veil)
     L.append(dt.ink_layer(f"{id}-veilfold2", dt.strands(lambda x: -260 + abs(x) * 0.4, lambda x: 90, -200, 200, n=26, seed=seed_of(id), wave=5), w=1.6, color=FINE))
     L.append(strokes(f"{id}-veilfold", [[(112, -150), (124, -70), (152, 20), (176, 90)], [(-110, -140), (-122, -60), (-150, 30), (-172, 96)],
@@ -164,7 +176,7 @@ def olga_head(id, mood="neutral"):
         L.append(dots(f"{id}-medc{k}", [(x, y)], r=2.0, color=RED_DK))
     L.append(dots(f"{id}-banddots", [(-60, -248), (-20, -252), (20, -252), (60, -248)], r=1.6, color=GOLD))
     # Temple rings (kolty): a chain and a big gold crescent pendant each side.
-    for s in (-1, 1):
+    for s in ((-1, 1) if kolty else ()):
         x = s * 108
         L.append(line(f"{id}-chain{s}", [(x, -232), (x + s * 3, -204), (x + s * 2, -180)], w=2.2, taper=(2, 2)))
         lun = [(x - 24, -180), (x, -172), (x + 24, -180), (x + 22, -158), (x + 9, -141), (x, -137), (x - 9, -141), (x - 22, -158)]
@@ -183,7 +195,7 @@ def olga_body(id):
     """Olga's robe, from the neck (0, 0) to the floor (0, 560)."""
     L = []
     robe = [(-50, -10), (50, -10), (104, 24), (112, 120), (104, 260), (124, 420), (156, 556), (0, 566), (-156, 556), (-124, 420), (-104, 260), (-112, 120), (-104, 24)]
-    L.append(shape(f"{id}-robe", robe, COBALT, w=4.2))
+    L.append(shape(f"{id}-robe", robe, COBALT, w=4.2, texture=[tex("cloth", 7, COBALT_DK, width=1.2, density=0.9), shade(0.45, color=COBALT_DK, scale=7)]))
     L += matted(f"{id}-robesh", [light_split(f"{id}-robesh-s", 10, -20, 600, color=COBALT_DK)], robe)
     # Gold trim down the front and round the hem.
     L.append(shape(f"{id}-trim", [(-10, 0), (10, 0), (18, 560), (-18, 560)], GOLD, w=2.6, smooth=0.3))
@@ -205,7 +217,7 @@ def olga_body(id):
 def sleeve(id, length=250, width=56, fill=COBALT, cuff=GOLD, shade=COBALT_DK):
     """An arm hanging from the shoulder at (0, 0), wrist at (0, length)."""
     pts = [(-width * 0.45, 0), (width * 0.45, 4), (width * 0.55, length * 0.5), (width * 0.6, length - 14), (-width * 0.55, length - 10), (-width * 0.5, length * 0.5)]
-    L = [shape(f"{id}-sleeve", pts, fill, w=3.8)]
+    L = [shape(f"{id}-sleeve", pts, fill, w=3.8, texture=[tex("cloth", 7, shade, width=1.2, density=0.9), tex("hatch", 6, shade, 0.5, LIGHT_DAY, -30, width=1.2)])]
     L += matted(f"{id}-sh", [light_split(f"{id}-sh-s", 2, -20, length + 20, color=shade)], pts)
     L.append(strokes(f"{id}-folds", [[(-6, length * 0.25), (-10, length * 0.55)], [(10, length * 0.45), (12, length * 0.75)]], w=2.0, color=shade, taper=(6, 6)))
     if cuff:
@@ -330,7 +342,9 @@ def olga(id, pos, scale=1.0, mood_keys=None, moods=None, arm_l=None, arm_r=None,
         if rot is not None:
             arm["transform"]["rotation"] = rot
         parts.insert(0 if s > 0 else len(parts), arm)
-    head = comp(f"{id}-head", head_swaps(f"{id}-hd", olga_head, moods, mood_keys), pos=(0, -596), anchor=(0, 0))
+    # The kolty hang outside the expression drawings so they can swing.
+    head = comp(f"{id}-head", head_swaps(f"{id}-hd", lambda i, m: olga_head(i, m, kolty=False), moods, mood_keys)
+                + [kolt(f"{id}-kolt{s}", s) for s in (-1, 1)], pos=(0, -596), anchor=(0, 0))
     parts.append(head)
     return comp(id, parts, pos=pos, **({"transform": {"position": r2(pos), "scale": [scale, scale]}} if scale != 1 else {}), **extra)
 
@@ -436,7 +450,7 @@ def envoy_body(id, tunic=RED, plaid=CREAM):
         legs.append(shape(f"{id}-boot{s}", boot, INK, w=2.4, smooth=0.5))
     L += legs
     body = [(-100, 0), (100, 0), (196, 60), (236, 170), (232, 260), (196, 324), (110, 344), (0, 348), (-110, 344), (-196, 324), (-232, 260), (-236, 170), (-196, 60)]
-    L.append(shape(f"{id}-tunic", body, tunic, w=4.4))
+    L.append(shape(f"{id}-tunic", body, tunic, w=4.4, texture=shade(0.5, color=INK, scale=8)))
     plaid_segs = [[(x, -10), (x + 6, 350)] for x in range(-200, 210, 34)] + [[(-210, y), (210, y + 4)] for y in range(30, 340, 34)]
     L += matted(f"{id}-plaid", [light_split(f"{id}-sh", 10, -20, 380, color=RED_DK),
                                 strokes(f"{id}-pl", plaid_segs, w=3.6, color=plaid, taper=(0, 0), pressure=0.15),
@@ -445,7 +459,7 @@ def envoy_body(id, tunic=RED, plaid=CREAM):
     L.append(shape(f"{id}-buckle", [(-18, 212), (18, 212), (18, 248), (-18, 248)], GOLD, w=2.4, smooth=0.3))
     # Fur cloak over the shoulders.
     cloak = [(-180, 40), (-100, -10), (0, 6), (100, -10), (180, 40), (190, 110), (150, 96), (110, 120), (60, 92), (0, 110), (-60, 92), (-110, 120), (-150, 96), (-190, 110)]
-    L.append(shape(f"{id}-cloak", barbed(cloak, depth=7, every=1, seed=seed_of(id)), GOLD, w=3.4, rough=0.5, smooth=0.6))
+    L.append(shape(f"{id}-cloak", barbed(cloak, depth=7, every=1, seed=seed_of(id)), GOLD, w=3.4, rough=0.5, smooth=0.6, texture=tex("fur", 8, INK, 0.7, LIGHT_DAY, width=1.3)))
     L += matted(f"{id}-cloaksh", [light_split(f"{id}-cloaksh-s", 20, -20, 140, color=GOLD_DK),
                                   strokes(f"{id}-cfur", dash_rows(-190, 190, 0, 120, gap=12, dash=8, slant=80, seed=16), w=1.8, color=INK, taper=(2, 2))], cloak)
     return L
@@ -536,10 +550,10 @@ def igor_body(id):
         L.append(shape(f"{id}-leg{s}", [(s * 20, 220), (s * 80, 220), (s * 82, 300), (s * 24, 300)], COBALT_DK, w=3.2, smooth=0.4))
         L.append(shape(f"{id}-boot{s}", [(s * 16, 292), (s * 86, 292), (s * 112, 328), (s * 14, 330)], INK, w=2.4, smooth=0.5))
     cloak = [(-110, 0), (110, 0), (178, 120), (190, 250), (0, 262), (-190, 250), (-178, 120)]
-    L.append(shape(f"{id}-cloak", cloak, RED, w=4.0))
+    L.append(shape(f"{id}-cloak", cloak, RED, w=4.0, texture=[tex("cloth", 8, RED_DK, width=1.2), shade(0.45, color=RED_DK)]))
     L += matted(f"{id}-cloaksh", [light_split(f"{id}-cloaksh-s", 10, -20, 280, color=RED_DK)], cloak)
     mail = [(-80, 0), (80, 0), (130, 70), (136, 170), (110, 236), (0, 246), (-110, 236), (-136, 170), (-130, 70)]
-    L.append(shape(f"{id}-mail", mail, COBALT_LT, w=4.0))
+    L.append(shape(f"{id}-mail", mail, COBALT_LT, w=4.0, texture=[tex("foliage", 6, COBALT_DK, width=1.1), shade(0.45, color=COBALT_DK)]))
     L += matted(f"{id}-mailt", [light_split(f"{id}-mailsh", 10, -20, 260, color=COBALT),
                                 strokes(f"{id}-rings", dash_rows(-140, 140, 6, 240, gap=9, dash=6, slant=60, seed=23), w=1.6, color=COBALT_DK, taper=(1.5, 1.5))], mail)
     L.append(shape(f"{id}-belt", [(-134, 150), (0, 160), (134, 150), (132, 174), (0, 184), (-132, 174)], INK, w=2.4, smooth=0.5))
@@ -571,7 +585,7 @@ def mal(id, pos, scale=1.0, **extra):
     grin. A single drawing (an extra) that breathes."""
     L = []
     robe = [(-60, -560), (60, -560), (90, -420), (100, -200), (120, 0), (-120, 0), (-100, -200), (-90, -420)]
-    L.append(shape(f"{id}-robe", robe, RED, w=4.0))
+    L.append(shape(f"{id}-robe", robe, RED, w=4.0, texture=[tex("cloth", 8, RED_DK, width=1.2), shade(0.45, color=RED_DK)]))
     L += matted(f"{id}-robesh", [light_split(f"{id}-rs", 0, -600, 20, color=RED_DK),
                                  strokes(f"{id}-pl", [[(x, -580), (x + 8, 20)] for x in range(-110, 120, 30)] + [[(-130, y), (130, y + 4)] for y in range(-540, 10, 34)], w=3.0, color=GOLD, taper=(0, 0), pressure=0.1)], robe)
     face = [(0, -800), (40, -796), (58, -760), (62, -700), (56, -640), (40, -600), (0, -590), (-40, -600), (-56, -640), (-62, -700), (-58, -760), (-40, -796)]
@@ -613,7 +627,7 @@ def guard(id, pos, scale=1.0, flip=False, spear=True, mood="neutral", **extra):
     for s in (-1, 1):
         L.append(shape(f"{id}-leg{s}", [(s * 12, -70), (s * 56, -70), (s * 58, -10), (s * 14, -10)], CREAM_DK, w=3.0, smooth=0.4))
         L.append(shape(f"{id}-boot{s}", [(s * 8, -16), (s * 62, -16), (s * 80, 4), (s * 8, 6)], INK, w=2.2, smooth=0.5))
-    L.append(shape(f"{id}-tunic", body, RED, w=3.8))
+    L.append(shape(f"{id}-tunic", body, RED, w=3.8, texture=shade(0.5, color=RED_DK, scale=6)))
     L += matted(f"{id}-ts", [light_split(f"{id}-tss", 8, -380, 0, color=RED_DK)], body)
     L.append(shape(f"{id}-belt", [(-82 * w, -170), (82 * w, -170), (82 * w, -152), (-82 * w, -152)], INK, w=2.0, smooth=0.4))
     face = blob(0, -430, 54, 66, n=12, lump=0.06, seed=seed_of(id))
@@ -648,7 +662,7 @@ def drevlian(id, pos, scale=1.0, flip=False, mood="neutral", tunic=CREAM, **extr
     for s in (-1, 1):
         L.append(shape(f"{id}-leg{s}", [(s * 12, -50), (s * 60, -50), (s * 60, -8), (s * 14, -8)], CREAM_DK, w=3.0, smooth=0.4))
         L.append(shape(f"{id}-boot{s}", [(s * 8, -14), (s * 64, -14), (s * 80, 4), (s * 8, 6)], INK, w=2.2, smooth=0.5))
-    L.append(shape(f"{id}-tunic", body, tunic, w=3.8))
+    L.append(shape(f"{id}-tunic", body, tunic, w=3.8, texture=shade(0.5, color=FINE, scale=6)))
     L += matted(f"{id}-ts", [light_split(f"{id}-tss", 8, -360, 0, color=CREAM_DK if tunic == CREAM else RED_DK),
                              strokes(f"{id}-pl", [[(x, -340), (x + 4, -30)] for x in range(-100, 110, 36)], w=2.4, color=RED, taper=(0, 0), pressure=0.1)], body)
     face = blob(0, -400, 62, 64, n=12, lump=0.08, seed=seed_of(id))
@@ -661,7 +675,7 @@ def drevlian(id, pos, scale=1.0, flip=False, mood="neutral", tunic=CREAM, **extr
         L += eye(f"{id}-eye{s}", s * 24, -428, w=18, h=8, look=(0.2, 0), mood=mood, side=s, lash=4.0)
     L += mouth(f"{id}-mouth", 0, -370, w=26, mood={"neutral": "neutral", "joy": "grin"}.get(mood, mood), jaw=0.5 if mood in ("shock", "fear") else 0.1)
     hat = [(-66, -440), (-70, -490), (-40, -530), (0, -540), (40, -530), (70, -490), (66, -440)]
-    L.append(shape(f"{id}-hat", barbed(hat, depth=5, every=1, seed=seed_of(id) + 2), GOLD, w=3.2, rough=0.4, smooth=0.6))
+    L.append(shape(f"{id}-hat", barbed(hat, depth=5, every=1, seed=seed_of(id) + 2), GOLD, w=3.2, rough=0.4, smooth=0.6, texture=tex("fur", 6, INK, 0.7, width=1.1)))
     L.append(strokes(f"{id}-fur", dash_rows(-60, 60, -528, -448, gap=12, dash=8, slant=75, seed=seed_of(id)), w=1.6, color=INK, taper=(2, 2)))
     t = {"position": r2(pos)}
     sx = -scale if flip else scale
