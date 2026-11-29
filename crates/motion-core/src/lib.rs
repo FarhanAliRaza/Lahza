@@ -9,6 +9,7 @@
 
 pub mod camfit;
 pub mod catalog;
+pub mod character;
 pub mod check;
 pub mod compile;
 pub mod dm;

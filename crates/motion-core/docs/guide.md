@@ -465,6 +465,34 @@ reference.
                "rotation": {"keys": [{"at": 0, "v": 0}, {"at": 4, "v": 90}]}}}
 ```
 
+## Drawn characters: the `character` component
+
+A drawn cast member is a `character` component, not loose layers keyed by
+hand: draw each view once (`views`: front, three_quarter, side), give the
+parts anchors at their joints, and say what the character does:
+
+- `poses` name the attitudes (offsets of the parts from the drawing) and
+  `act` plays them at cues, `word:` references included, so the acting
+  lands on the narration. Change pose every 0.3–0.5 s in a talking shot;
+  `on: "twos"` (the default) holds each drawing two frames while it moves.
+- `blink` (open and shut eyes), `breathe` (a slow scale on the torso) and
+  `mouth` (lip sync from the word track: rest, open, wide, round, closed
+  drawings) keep a held pose alive without keys.
+- `springs` hang hair, plaits, sleeves and ear-rings off the part they
+  move with: they lag its turns, overshoot and settle.
+- `view` cuts between the drawings (turning to the other character is a
+  cut to the side view, not a squashed front view).
+
+```json
+{"id": "olga", "kind": "component", "component": "character", "transform": {"position": [540, 1100]},
+ "params": {"views": {"front": [ …layers: head, eyes, shut, m-rest, m-open, m-round, plait, arm… ]},
+            "poses": {"accuse": {"arm": {"rotation": -70}, "head": {"rotation": -6}}},
+            "act": [{"at": "word:bury", "pose": "accuse", "dur": "8f"}, {"at": "word:alive + 0.4", "pose": "neutral"}],
+            "blink": {"open": "eyes", "closed": "shut"}, "breathe": {"part": "torso"},
+            "mouth": {"shapes": {"rest": "m-rest", "open": "m-open", "round": "m-round"}},
+            "springs": [{"part": "plait", "follow": "head"}]}}
+```
+
 ## Characters: skinned models
 
 `model_import` brings a rigged glTF (Blender: export the armature with

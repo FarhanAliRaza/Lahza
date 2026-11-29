@@ -115,6 +115,22 @@ pub const KINDS: &[Kind] = &[
             ("value_format", "suffix after the last value's label, e.g. \"%\"", "\"\""),
         ],
     },
+    Kind {
+        name: "character",
+        summary: "A drawn character that acts from intent: your layers per view (the drawing), named poses played at cue times on twos, blinks, breathing, lip sync from the word track and springy secondary motion. Children: one comp per view (<view>), holding that view's layers as <view>-<id>. Give parts anchors at their joints (a head at the neck, an arm at the shoulder) so poses turn them where they hinge.",
+        params: &[
+            ("views", "{name: [layers]}: the drawing in each view (front, three_quarter, side, back…); the same part ids in every view", "required"),
+            ("view", "a view name, or keys [{at, v: name}] (a cut to the other drawing)", "the first view"),
+            ("poses", "{name: {part id: {rotation: deg, position: [dx, dy], scale: [sx, sy], opacity}}}: offsets from the drawing; parts a pose leaves out go back to the drawing (pose \"neutral\": all of them)", "{}"),
+            ("act", "[{at: time or reference (word:…, beat:…), pose, dur: move length (\"6f\"), ease (\"gesture\")}]: the acting; a new pose every 0.3–0.5 s reads as alive", "[]"),
+            ("on", "twos (a new drawing every second frame while moving: hand-drawn) or ones", "\"twos\""),
+            ("blink", "{open: eyes layer, closed: shut eyes layer, every: s (3.2, irregular, now and then double), dur: s (4 frames), seed}", "none"),
+            ("breathe", "{part, amount: scale (0.015), period: s (3.6)}", "none"),
+            ("mouth", "{shapes: {rest, open, wide, round, closed: layer ids (rest required; others fall back)}, track (\"word\"), from, to, rate: changes per second (12)}: lip sync from the words' letters", "none"),
+            ("springs", "[{part, follow: the part it hangs from, stiffness (90), damping (7), gain (1)}]: hair, plaits, sleeves, ear-rings lag the follow part's turns, overshoot and settle (the part must not be posed; parent it to follow)", "[]"),
+            ("until", "time: blinks run until then", "120"),
+        ],
+    },
 ];
 
 pub fn kind(name: &str) -> Option<&'static Kind> {
@@ -130,6 +146,7 @@ pub fn generate(component: &str, params: &Value, ctx: &Ctx) -> Result<Vec<Value>
         "callout" => callout(&p),
         "counter" => counter(&p, ctx),
         "chart" => chart(&p),
+        "character" => crate::character::generate(params, ctx),
         // The sea, the countries (the children with a `name`) and the
         // lakes are the map itself: background for `check`.
         "map" => crate::map::generate(params, ctx.width, ctx.height).map(|mut out| {
@@ -199,9 +216,40 @@ pub fn build_children(id: &str, c: &crate::document::ComponentLayer, ctx: &Ctx) 
             let child = j["id"].as_str().unwrap_or("").to_string();
             let mut layer = crate::document::Layer::from_json(j).map_err(|e| format!("child {child}: {e}"))?;
             layer.id = format!("{prefix}{child}");
+            // Layers nested in a child (a character's views) get the prefix
+            // too, so two components' insides never share an id.
+            if let Some(kids) = layer.children_mut() {
+                prefix_layers(kids, &prefix);
+            }
             Ok(layer)
         })
         .collect()
+}
+
+/// Prefixes the ids in a parsed layer tree and the references between
+/// siblings (parent, matte, follow).
+fn prefix_layers(layers: &mut [crate::document::Layer], prefix: &str) {
+    let ids: Vec<String> = layers.iter().map(|l| l.id.clone()).collect();
+    let fix = |s: &mut String| {
+        if ids.contains(s) {
+            *s = format!("{prefix}{s}");
+        }
+    };
+    for l in layers.iter_mut() {
+        l.id = format!("{prefix}{}", l.id);
+        if let Some(p) = l.common.parent.as_mut() {
+            fix(p);
+        }
+        if let Some(m) = l.common.matte.as_mut() {
+            fix(&mut m.layer);
+        }
+        if let Some(f) = l.common.follow.as_mut() {
+            fix(&mut f.layer);
+        }
+        if let Some(kids) = l.children_mut() {
+            prefix_layers(kids, prefix);
+        }
+    }
 }
 
 /// Prefixes children's references to one another (`parent`,
