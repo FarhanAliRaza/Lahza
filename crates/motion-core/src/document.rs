@@ -2696,6 +2696,43 @@ pub struct MeshLayer {
     /// (`model_import` writes it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<Skin>,
+    /// Ink lines drawn over the mesh: its silhouette, its open edges and
+    /// the creases sharper than `crease`, hidden where a nearer mesh of the
+    /// same layer list covers them (a 3D set drawn like a cel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<MeshOutline>,
+}
+
+/// A mesh's ink lines (`MeshLayer::outline`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshOutline {
+    #[serde(default = "texture_color")]
+    pub color: Color,
+    /// Output px.
+    #[serde(default = "outline_width")]
+    pub width: f64,
+    /// Degrees between two faces' normals above which their shared edge is
+    /// inked (0: the silhouette and open edges only).
+    #[serde(default = "outline_crease")]
+    pub crease: f64,
+    /// Inner lines (creases) this much thinner than the silhouette.
+    #[serde(default = "outline_inner")]
+    pub inner: f64,
+    /// The pen (taper, pressure, wobble, boil; px are output px). Default:
+    /// a dip pen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink: Option<Ink>,
+}
+
+fn outline_width() -> f64 {
+    3.5
+}
+fn outline_crease() -> f64 {
+    40.0
+}
+fn outline_inner() -> f64 {
+    0.6
 }
 
 /// A skin: which of the file's skins (`index`) and, in that skin's joint
@@ -3097,11 +3134,50 @@ pub struct Material {
     /// Faceted: one normal per triangle (low-poly look).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faceted: Option<bool>,
+    /// Cel paint: the light in flat bands with a hard edge (the colour,
+    /// then `shade` where the light does not reach), as an animation cel
+    /// is painted. Shadows from the lights fall in the shade colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cel: Option<Cel>,
     /// A Slang function of the project's shaders that shades the surface
     /// over the rest of the material (docs/slang/materials.md): `"marble"`
     /// or `{"function": "marble", "params": [...]}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slang: Option<SlangSurface>,
+}
+
+/// Cel paint (`Material::cel`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cel {
+    /// Tones from shade to full colour (2: lit and shade).
+    #[serde(default = "cel_bands")]
+    pub bands: u32,
+    /// The shade tone (default: the colour darkened and cooled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shade: Option<Color>,
+    /// How little light still counts as lit (0..1 of the brightest).
+    #[serde(default = "cel_threshold")]
+    pub threshold: f64,
+    /// A hard highlight where the light glints, 0..1 its size (0 none).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub highlight: f64,
+    /// The highlight's colour (default near white).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_color: Option<Color>,
+}
+
+impl Default for Cel {
+    fn default() -> Self {
+        Cel { bands: 2, shade: None, threshold: cel_threshold(), highlight: 0.0, highlight_color: None }
+    }
+}
+
+fn cel_bands() -> u32 {
+    2
+}
+fn cel_threshold() -> f64 {
+    0.2
 }
 
 /// A material's Slang surface function (`Material::slang`).
@@ -3373,6 +3449,8 @@ pub enum MaterialPreset {
     Emissive,
     /// Unlit flat colour.
     Flat,
+    /// Cel paint: two flat tones split hard by the light (see `cel`).
+    Cel,
     /// Invisible except for the shadows falling on it (`color` tints them,
     /// `opacity` is their strength): drops meshes' shadows onto 2D layers.
     Shadow,

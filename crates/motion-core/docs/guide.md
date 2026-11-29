@@ -444,6 +444,13 @@ reference.
   with thin streaks mean the `night` environment.
 - **Camera**: the scene camera's `fov`, `orbit`, `dolly`, depth of field
   (`aperture`, `focus`) and motion blur all apply.
+- **Drawn sets**: for a hand-drawn film, build the set in 3D and draw it
+  like a cel: `preset: cel` on every mesh (flat tones split hard by one
+  key light, its shadows in the shade tone) and an `outline` on each
+  (silhouette, open edges and creases in ink, hidden behind nearer
+  meshes, boiling with the rest of the line). The camera can then orbit,
+  dolly and parallax for real while every frame still reads as inked
+  paint; add 2D `texture` marks on flat cards for the surface detail.
 - **Viewport looks**: `preset: wireframe` draws a mesh's edges (`fill`
   for hidden-line); a wire cage over a glossy copy of the same mesh reads
   as a 3D app's viewport.

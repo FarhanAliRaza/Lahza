@@ -26,6 +26,7 @@ mod ngx;
 mod oidn;
 mod sky_cpu;
 mod mesh_gen;
+mod mesh_ink;
 mod pool;
 pub mod raster;
 pub mod shader;

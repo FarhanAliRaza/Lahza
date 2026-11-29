@@ -2163,3 +2163,14 @@ fn textures_mark_inside_the_shape_and_shade_away_from_the_light() {
     assert!(bottom > 400, "the shadow side carries marks ({bottom} dark px)");
     assert!(top < bottom / 10, "the lit side stays clear ({top} against {bottom})");
 }
+
+#[test]
+fn gpu_matches_cpu_textures() {
+    let p = project(json!([
+        {"id": "r", "kind": "shape", "shape": "rect", "size": [200, 140], "radius": 20, "fill": "#e0d0b0", "transform": {"position": [160, 90], "rotation": 7},
+         "texture": [{"kind": "stone", "scale": 12, "seed": 3}, {"kind": "hatch", "scale": 8, "cover": 0.5}]},
+        {"id": "c", "kind": "shape", "shape": "path", "d": {"shape": "circle", "size": 90}, "fill": "#a06030", "transform": {"position": [70, 60]},
+         "texture": [{"kind": "wood", "scale": 10}, {"kind": "stipple", "scale": 8, "cover": 0.4}]}
+    ]));
+    assert_gpu_matches_cpu_within(&p, &[0.0], 0.002);
+}

@@ -645,6 +645,7 @@ impl Builder<'_> {
         // come last (glass refracts the cards too).
         let mut cards: Vec<usize> = Vec::new();
         let mut deferred: Vec<usize> = Vec::new();
+        let mut after_meshes = None;
         for (i, layer) in layers.iter().enumerate() {
             if crate::mesh3d::see_through(layer) {
                 deferred.push(i);
@@ -659,9 +660,62 @@ impl Builder<'_> {
             }
             self.meshes.set_current(i);
             self.emit(layer, root, canvas, list, pending, out);
+            if matches!(layer.content, Content::Mesh(_)) {
+                after_meshes = Some(out.len());
+            }
         }
         self.flush_deferred(layers, &mut cards, &mut deferred, root, canvas, list, pending, out);
+        // Ink lines over the meshes: after the last opaque mesh, before
+        // the flat layers drawn over the meshes.
+        if let Some(at) = after_meshes {
+            let inked = self.mesh_outline_items(layers, root, canvas, list);
+            if !inked.is_empty() {
+                let at = at.min(out.len());
+                out.splice(at..at, inked);
+            }
+        }
         self.meshes.close_run();
+    }
+
+    /// The ink lines of a layer list's meshes that have an `outline`,
+    /// hidden behind the list's nearer opaque meshes (`mesh_ink`).
+    fn mesh_outline_items(&mut self, layers: &[LayerState], root: Proj, canvas: (u32, u32), list: &mut DisplayList) -> Vec<Item> {
+        let mut items = Vec::new();
+        if !layers.iter().any(|l| matches!(&l.content, Content::Mesh(m) if m.outline.is_some())) {
+            return items;
+        }
+        let mut depth = crate::mesh_ink::Depth::new(canvas.0, canvas.1);
+        let mut placed = Vec::new();
+        for layer in layers {
+            let Content::Mesh(m) = &layer.content else { continue };
+            if crate::mesh3d::see_through(layer) {
+                continue;
+            }
+            let Some(mesh) = self.meshes.get(m) else { continue };
+            let p = crate::mesh_ink::place(&mesh, m, root);
+            depth.draw(&p);
+            if let Some(o) = m.outline {
+                placed.push((p, o, layer.opacity, blend_code(layer.blend)));
+            }
+        }
+        let tolerance = path::tolerance(1.0);
+        for (p, o, opacity, blend) in placed {
+            let (outer, inner) = crate::mesh_ink::lines(&p, &depth, o.crease);
+            let width = o.width * root.max_scale();
+            let ink = o.ink.unwrap_or(lahza_motion_core::document::Ink { taper: [width * 3.0, width * 3.0], pressure: 0.35, pressure_scale: 64.0, wobble: 0.5, wobble_scale: 40.0, seed: 0, fixed: true, boil: 0.0 });
+            let mut outline = ink_wound(&outer, width, &ink, tolerance);
+            outline.extend(ink_wound(&inner, width * o.inner.max(0.0), &lahza_motion_core::document::Ink { seed: ink.seed.wrapping_add(31), ..ink }, tolerance));
+            let (first, count, b) = push_segments(&outline, true, &mut list.segments);
+            if count == 0 {
+                continue;
+            }
+            let mut prim = Prim { kind: [PRIM_SHAPE, SHAPE_PATH, blend, FLAG_FILL], geom2: [f32::from_bits(first), f32::from_bits(count), 0.0, 0.0], ..Default::default() };
+            set_fill(&mut prim, &PaintState::Solid(o.color), &mut list.stops, b);
+            if let Some((prim, _)) = with_inverse(prim, Proj::IDENTITY, opacity) {
+                items.push(Item { prim, forward: Proj::IDENTITY, bounds: [b[0] - 2.0, b[1] - 2.0, b[2] + 2.0, b[3] + 2.0] });
+            }
+        }
+        items
     }
 
     /// Sky visibility for a rasterised list (`TraceOptions::sky`): its
@@ -1809,7 +1863,7 @@ fn not_plain(layer: &LayerState) -> Option<&'static str> {
 fn untraceable(layers: &[LayerState]) -> Option<(std::sync::Arc<str>, &'static str)> {
     layers.iter().find_map(|l| {
         let why = match &l.content {
-            Content::Mesh(m) => not_plain(l).or_else(|| m.materials.iter().any(|x| x.wireframe > 0.0).then_some("a wireframe")),
+            Content::Mesh(m) => not_plain(l).or_else(|| m.materials.iter().any(|x| x.wireframe > 0.0).then_some("a wireframe")).or_else(|| m.outline.is_some().then_some("an ink outline")),
             Content::Group(_) => None,
             _ if l.view.is_none() || trace_card_candidate(l) => None,
             _ => Some(not_plain(l).unwrap_or("a flat 3D layer the tracer can't place")),
@@ -2173,6 +2227,27 @@ fn path_items(s: &ShapeState, matrix: Proj, opacity: f64, blend: u32, stops: &mu
     items
 }
 
+/// `path::ink_outline`, with every line's outline wound the same way
+/// (a closed line's outer ring positive, its inner ring negative), so
+/// overlapping lines stay filled under non-zero winding and a loop stays
+/// a ring.
+fn ink_wound(lines: &[Vec<(f64, f64)>], width: f64, ink: &lahza_motion_core::document::Ink, tolerance: f64) -> Vec<Vec<(f64, f64)>> {
+    let area = |poly: &[(f64, f64)]| -> f64 { let n = poly.len(); (0..n).map(|i| { let (a, b) = (poly[i], poly[(i + 1) % n]); a.0 * b.1 - b.0 * a.1 }).sum() };
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let ink = lahza_motion_core::document::Ink { seed: ink.seed.wrapping_add((i as u32).wrapping_mul(7919)), ..*ink };
+        let mut polys = path::ink_outline(std::slice::from_ref(line), width, &ink, tolerance);
+        let biggest = polys.iter().map(|p| area(p)).fold(0.0f64, |a, b| if b.abs() > a.abs() { b } else { a });
+        if biggest < 0.0 {
+            for p in &mut polys {
+                p.reverse();
+            }
+        }
+        out.extend(polys);
+    }
+    out
+}
+
 /// A shape's texture marks as filled paths, over the shape (`subpaths`
 /// are its outline in layer units). Rotated layers are baked to canvas
 /// space like solid paths, so the marks split per tile.
@@ -2260,18 +2335,12 @@ fn texture_outline(subpaths: &[path::Poly], tex: &lahza_motion_core::document::T
         fixed: false,
         boil: 0.0,
     };
-    let mut out = path::ink_outline(&marks.strokes, tex.width, &ink, tolerance);
+    let mut out = ink_wound(&marks.strokes, tex.width, &ink, tolerance);
     for ((x, y), r) in marks.dots {
         let r = r * tex.width;
         let n = ((r / tolerance.max(1e-3)).sqrt() * 3.0).clamp(6.0, 16.0) as usize;
-        out.push((0..n).map(|i| { let a = std::f64::consts::TAU * i as f64 / n as f64; (x + r * a.cos(), y + r * a.sin()) }).collect());
-    }
-    for poly in &mut out {
-        let n = poly.len();
-        let area: f64 = (0..n).map(|i| { let (a, b) = (poly[i], poly[(i + 1) % n]); a.0 * b.1 - b.0 * a.1 }).sum();
-        if area < 0.0 {
-            poly.reverse();
-        }
+        // Counter-clockwise in y-down canvas terms: positive area, like the marks.
+        out.push((0..n).map(|i| { let a = -std::f64::consts::TAU * i as f64 / n as f64; (x + r * a.cos(), y - r * a.sin()) }).collect());
     }
     out
 }

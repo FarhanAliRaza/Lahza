@@ -713,7 +713,7 @@ impl MeshCache {
         base
     }
 
-    fn get(&mut self, m: &MeshState) -> Option<Arc<Mesh>> {
+    pub(crate) fn get(&mut self, m: &MeshState) -> Option<Arc<Mesh>> {
         let key = self.key_of(m);
         self.get_keyed(m, &key)
     }
@@ -2008,6 +2008,9 @@ pub const CARD_STANDS: f32 = 1.0 / 512.0;
 pub const FLAG_WIRE: u32 = 32;
 /// A volume (haze, beam): scattered light along the chord, not a surface.
 pub const FLAG_VOLUME: u32 = 64;
+/// Cel paint: rows 34 [shade rgb, bands + threshold], 35 [highlight rgb,
+/// its size] (128 is `surfaces::FLAG_SLANG`).
+pub const FLAG_CEL: u32 = 256;
 
 /// Shadow filter taps (a Poisson disk on the unit circle).
 pub const SHADOW_TAPS: [[f32; 2]; 8] = [[-0.613, 0.617], [0.170, -0.040], [-0.299, -0.792], [0.645, 0.493], [-0.651, -0.075], [0.421, -0.718], [-0.084, 0.290], [0.874, -0.130]];
@@ -2044,7 +2047,7 @@ pub(crate) fn piece_colors(m: &MeshState, part: usize) -> usize {
 }
 
 /// Rows per material (GPU raster, CPU raster and path tracer agree).
-pub(crate) const MAT_ROWS: usize = 34;
+pub(crate) const MAT_ROWS: usize = 36;
 
 /// Rows of one material:
 /// 0 [base rgb linear, opacity], 1 [metallic, roughness, clear coat, its
@@ -2082,8 +2085,15 @@ pub(crate) fn material_rows(m: &MeshState, part: usize, segment: u32, opacity: f
         rows[3] = [0.0, 0.0, 0.0, (mat.wireframe * scale) as f32];
         return rows;
     }
-    let flags = (mat.unlit as u32) * FLAG_UNLIT | (mat.faceted as u32) * FLAG_FACETED | (mat.shadow_catcher as u32) * FLAG_SHADOW_CATCHER | (mat.volume.is_some() as u32) * FLAG_VOLUME;
+    let flags = (mat.unlit as u32) * FLAG_UNLIT | (mat.faceted as u32) * FLAG_FACETED | (mat.shadow_catcher as u32) * FLAG_SHADOW_CATCHER | (mat.volume.is_some() as u32) * FLAG_VOLUME | (mat.cel.is_some() && !mat.unlit) as u32 * FLAG_CEL;
     let base = lin(color);
+    if let Some(cel) = &mat.cel {
+        // Shade: the colour darkened and cooled unless given.
+        let shade = cel.shade.map(lin).unwrap_or([base[0] * 0.42, base[1] * 0.46, base[2] * 0.62]);
+        rows[34] = [shade[0], shade[1], shade[2], (cel.bands.clamp(2, 8) as f64 + cel.threshold.clamp(0.0, 0.95)) as f32];
+        let glint = cel.highlight_color.map(lin).unwrap_or([0.95, 0.93, 0.88]);
+        rows[35] = [glint[0], glint[1], glint[2], cel.highlight.clamp(0.0, 1.0) as f32];
+    }
     rows[0] = [base[0], base[1], base[2], (color.0[3] * mat.opacity * opacity) as f32];
     rows[1] = [mat.metallic as f32, mat.roughness as f32, mat.clearcoat as f32, mat.clearcoat_roughness as f32];
     rows[2] = [mat.emissive[0] as f32, mat.emissive[1] as f32, mat.emissive[2] as f32, flags as f32];
@@ -4018,6 +4028,50 @@ fn shade_tri(prim: &Prim, m: &[[f32; 4]], groups: &[[f32; 4]], images: &[u32], t
         let a = if total > 0.0 { blocked / total * opacity } else { 0.0 };
         let c = base.map(encode);
         return [c[0] * a, c[1] * a, c[2] * a, a];
+    }
+    if flags & FLAG_CEL != 0 {
+        // Cel paint (motion.wgsl mirrors this): the share of the lights'
+        // brightness reaching the point, shadows included, cut into flat
+        // bands; a hard glint where the light reflects toward the eye.
+        let r34 = m[mb + mat * MAT_ROWS + 34];
+        let r35 = m[mb + mat * MAT_ROWS + 35];
+        let (mut lit, mut total, mut glint) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..m[lb][0] as usize {
+            let lrow = m[lb + 7 + i * LROWS];
+            let w = fdot(f3(m[lb + 7 + i * LROWS + 1]), [0.2126, 0.7152, 0.0722]);
+            let kind = lrow[3] as u32;
+            if kind == 2 || w <= 0.0 {
+                continue;
+            }
+            let l = if kind == 1 {
+                fnorm(fsub(f3(lrow), p))
+            } else if kind == 3 {
+                match area_light(m, lb + 7 + i * LROWS, p, n, v, 1.0) {
+                    Some(a) => a.l,
+                    None => continue,
+                }
+            } else {
+                f3(lrow)
+            };
+            total += w;
+            let n_l = fdot(n, l);
+            if n_l <= 0.0 {
+                continue;
+            }
+            let sh = shadow_of(m, lb, i).map_or(1.0, |sm| shadow(m, sm, p, ns));
+            lit += w * n_l * sh;
+            glint = glint.max(fdot(n, fnorm(fadd(l, v))) * sh);
+        }
+        let t = if total > 0.0 { lit / total } else { 1.0 };
+        let bands = r34[3].floor().max(2.0);
+        let thr = r34[3] - r34[3].floor();
+        let level = if t <= thr { 0.0 } else { (1.0 + ((t - thr) / (1.0 - thr).max(1e-3) * (bands - 1.0)).floor()).min(bands - 1.0) / (bands - 1.0) };
+        let mut c = fmix(f3(r34), base, level);
+        if r35[3] > 0.0 && glint > 1.0 - 0.12 * r35[3] {
+            c = f3(r35);
+        }
+        let c = fadd(c, emissive).map(encode);
+        return [c[0] * opacity, c[1] * opacity, c[2] * opacity, opacity];
     }
     if flags & FLAG_UNLIT != 0 {
         let c = fadd(base, emissive).map(|x| encode(x));

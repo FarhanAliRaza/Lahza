@@ -406,7 +406,7 @@ colour.
 Depth scales with `scale` (times `transform.scale_z`, default 1).
 
 Material: `preset` (`matte`, `plastic`, `glossy`, `coated`, `metal`,
-`chrome`, `brushed`, `velvet`, `liquid`, `glass`, `emissive`, `flat`, `shadow`) then any of `color`,
+`chrome`, `brushed`, `velvet`, `liquid`, `glass`, `emissive`, `flat`, `cel`, `shadow`) then any of `color`,
 `metallic` (0..1), `roughness` (0 mirror … 1 diffuse), `clearcoat` (0..1),
 `clearcoat_roughness`, `emissive` (colour), `emissive_strength`, `opacity`,
 `transmission` (0..1, glass), `ior` (glass: 1 no bending, 1.45 default,
@@ -417,6 +417,23 @@ unlit, in `color`; quad diagonals and cap fills are skipped) and `fill`
 (wireframe face colour: hidden-line; without it the wires are see-through
 and show the back edges). Preset `wireframe` is 1.5 px light grey wires.
 Colours and numbers are animatable.
+
+`cel` paints the surface like an animation cel: `{"bands": 2, "shade":
+colour, "threshold": 0.2, "highlight": 0, "highlight_color": colour}`.
+The share of the lights reaching a point (shadows included) is cut into
+`bands` flat tones from `shade` (default: the colour darkened and cooled)
+to the colour, with a hard edge; `highlight` > 0 adds a hard glint. Preset
+`cel` sets it. A mesh layer's `outline` inks it: `{"color", "width":
+output px (3.5), "crease": degrees (40), "inner": 0.6, "ink": pen}` draws
+its silhouette, open edges and the edges between faces turned more than
+`crease` apart (at `inner` × the width), chained into long strokes and
+hidden where a nearer opaque mesh of the same layer list covers them:
+
+```json
+{"id": "hut", "kind": "mesh", "mesh": {"type": "box", "size": [320, 260], "depth": 260},
+ "material": {"preset": "cel", "color": "#e2c79a"},
+ "outline": {"width": 4, "ink": {"wobble": 0.6, "boil": 12}}}
+```
 
 The model follows Blender's Principled BSDF, so materials carry over:
 

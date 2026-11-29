@@ -1794,7 +1794,7 @@ fn card_at(off: i32, w: i32, h: i32, x: i32, y: i32) -> vec4<f32> {
 }
 
 // Rows per mesh material (mesh3d::MAT_ROWS).
-const MAT_ROWS: u32 = 34u;
+const MAT_ROWS: u32 = 36u;
 // Rows per light (mesh3d::LROWS).
 const LROWS: u32 = 5u;
 // Rows per vertex (mesh3d::VROWS).
@@ -2249,6 +2249,48 @@ fn shade_tri(prim: Prim, tri: u32, q: vec2<f32>, occ: f32, compact: bool) -> vec
         var sa = 0.0;
         if total > 0.0 { sa = blocked / total * opacity; }
         return vec4<f32>(encode(base.x) * sa, encode(base.y) * sa, encode(base.z) * sa, sa);
+    }
+    if (flags & 256u) != 0u {
+        // Cel paint (mesh3d.rs mirrors this): the share of the lights'
+        // brightness reaching the point, shadows included, cut into flat
+        // bands; a hard glint where the light reflects toward the eye.
+        let r34 = b_mesh[mb + mat * MAT_ROWS + 34u];
+        let r35 = b_mesh[mb + mat * MAT_ROWS + 35u];
+        var lit = 0.0;
+        var total = 0.0;
+        var glint = 0.0;
+        for (var i = 0u; i < u32(b_mesh[lb].x); i++) {
+            let lrow = b_mesh[lb + 7u + i * LROWS];
+            let w = dot(b_mesh[lb + 7u + i * LROWS + 1u].xyz, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let kind = u32(lrow.w);
+            if kind == 2u || w <= 0.0 { continue; }
+            var l = lrow.xyz;
+            if kind == 1u {
+                l = normalize(lrow.xyz - p);
+            } else if kind == 3u {
+                let ar = area_light(lb + 7u + i * LROWS, p, n, v, 1.0);
+                if ar.ok == 0u { continue; }
+                l = ar.l;
+            }
+            total += w;
+            let n_l = dot(n, l);
+            if n_l <= 0.0 { continue; }
+            var sh = 1.0;
+            let soff = shadow_of(lb, i);
+            if soff != 0 { sh = shadow(u32(i32(lb) + soff), p, ns); }
+            lit += w * n_l * sh;
+            glint = max(glint, dot(n, normalize(l + v)) * sh);
+        }
+        var t = 1.0;
+        if total > 0.0 { t = lit / total; }
+        let bands = max(floor(r34.w), 2.0);
+        let thr = r34.w - floor(r34.w);
+        var level = 0.0;
+        if t > thr { level = min(1.0 + floor((t - thr) / max(1.0 - thr, 1e-3) * (bands - 1.0)), bands - 1.0) / (bands - 1.0); }
+        var c = mix(r34.xyz, base, level);
+        if r35.w > 0.0 && glint > 1.0 - 0.12 * r35.w { c = r35.xyz; }
+        c = c + emissive;
+        return vec4<f32>(encode(c.x) * opacity, encode(c.y) * opacity, encode(c.z) * opacity, opacity);
     }
     if (flags & 1u) != 0u {
         let c = base + emissive;

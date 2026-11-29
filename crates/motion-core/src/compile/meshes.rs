@@ -25,6 +25,8 @@ pub struct MeshState {
     pub lens: Option<[f64; 2]>,
     /// A skinned mesh's pose (set for every skinned mesh of a frame).
     pub skin: Option<Arc<SkinPose>>,
+    /// Ink lines over the mesh (its pen's seed stepped by its boil).
+    pub outline: Option<crate::document::MeshOutline>,
 }
 
 /// Where a skinned mesh's joints are at one moment.
@@ -57,6 +59,8 @@ pub struct MaterialState {
     pub thickness: f64,
     pub unlit: bool,
     pub faceted: bool,
+    /// Cel paint: flat tones by the light instead of shading.
+    pub cel: Option<crate::document::Cel>,
     /// Shows only the shadows falling on it.
     pub shadow_catcher: bool,
     /// Edge width in px (0: a surface).
@@ -150,6 +154,7 @@ impl MaterialState {
             thickness: 60.0,
             unlit: false,
             faceted: false,
+            cel: None,
             shadow_catcher: false,
             wireframe: 0.0,
             wire_fill: None,
@@ -207,6 +212,7 @@ impl MaterialState {
             MaterialPreset::Glass => MaterialState { roughness: 0.04, transmission: 0.92, ..base },
             MaterialPreset::Emissive => MaterialState { roughness: 0.5, ..base },
             MaterialPreset::Flat => MaterialState { unlit: true, ..base },
+            MaterialPreset::Cel => MaterialState { cel: Some(crate::document::Cel::default()), roughness: 1.0, specular: 0.0, ..base },
             MaterialPreset::Shadow => MaterialState { color: Color::BLACK, opacity: 0.55, shadow_catcher: true, ..base },
             MaterialPreset::Wireframe => MaterialState { color: Color([0.86, 0.89, 0.94, 1.0]), unlit: true, wireframe: 1.5, ..base },
         }
@@ -307,6 +313,7 @@ pub(super) struct CMaterial {
     thickness: Option<Prop<f64>>,
     unlit: Option<bool>,
     faceted: Option<bool>,
+    cel: Option<crate::document::Cel>,
     wireframe: Option<Prop<f64>>,
     fill: Option<Prop<Color>>,
     specular: Option<Prop<f64>>,
@@ -405,6 +412,7 @@ impl CMaterial {
         }
         m.unlit = self.unlit.unwrap_or(m.unlit);
         m.faceted = self.faceted.unwrap_or(m.faceted);
+        m.cel = self.cel.or(m.cel);
         m.specular = f(&self.specular, m.specular, 0.0, 1.0);
         m.anisotropy = f(&self.anisotropy, m.anisotropy, 0.0, 1.0);
         m.anisotropy_rotation = self.anisotropy_rotation.as_ref().map(|p| p.at(t)).unwrap_or(0.0).to_radians();
@@ -531,6 +539,7 @@ pub(super) struct CMesh {
     deform: Option<CSlang>,
     /// The skin's index in its file and its joints' layers.
     pub(super) skin: Option<(u32, Arc<[Arc<str>]>, crate::document::SkinBlend)>,
+    outline: Option<crate::document::MeshOutline>,
     /// Last parameters, so unchanged frames share one `Arc` (and one
     /// cached mesh in the renderer).
     last: std::sync::Mutex<Option<Arc<MeshParams>>>,
@@ -564,6 +573,7 @@ fn merge(base: &Material, over: Option<&Material>) -> Material {
         thickness: o.thickness.clone().or_else(|| base.thickness.clone()),
         unlit: o.unlit.or(base.unlit),
         faceted: o.faceted.or(base.faceted),
+        cel: o.cel.or(base.cel),
         specular: o.specular.clone().or_else(|| base.specular.clone()),
         specular_tint: o.specular_tint.clone().or_else(|| base.specular_tint.clone()),
         anisotropy: o.anisotropy.clone().or_else(|| base.anisotropy.clone()),
@@ -639,6 +649,7 @@ impl Compiler<'_> {
             thickness: m.thickness.as_ref().map(|p| self.prop(p, id, &w("thickness"), start, step, shift)),
             unlit: m.unlit,
             faceted: m.faceted,
+            cel: m.cel,
             wireframe: m.wireframe.as_ref().map(|p| self.prop(p, id, &w("wireframe"), start, step, shift)),
             fill: m.fill.as_ref().map(|p| self.prop(p, id, &w("fill"), start, step, shift)),
             specular: m.specular.as_ref().map(|p| self.prop(p, id, &w("specular"), start, step, shift)),
@@ -860,6 +871,7 @@ impl Compiler<'_> {
             segments: m.segments.clamp(1, 360),
             gap: self.prop(&m.gap, id, "gap", start, step, shift),
             detail: m.detail,
+            outline: m.outline,
             last: std::sync::Mutex::new(None),
         }
     }
@@ -1188,6 +1200,10 @@ impl CMesh {
             part_colors: std::array::from_fn(|i| self.part_colors[i].iter().map(|c| clamp_color(c.at(t))).collect()),
             lighting: None,
             skin: self.skin.as_ref().map(|(index, ids, blend)| Arc::new(SkinPose { index: *index, blend: *blend, ids: ids.clone(), joints: Vec::new() })),
+            outline: self.outline.map(|o| match o.ink {
+                Some(ink) if ink.boil > 0.0 => crate::document::MeshOutline { ink: Some(crate::document::Ink { seed: ink.seed.wrapping_add(((t * ink.boil).floor() as i64 as u32).wrapping_mul(7919)), ..ink }), ..o },
+                _ => o,
+            }),
         }
     }
 }

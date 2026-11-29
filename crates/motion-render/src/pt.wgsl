@@ -108,7 +108,7 @@ fn unpack(v: u32) -> vec4<f32> {
 
 const PI: f32 = 3.14159265;
 // Rows per material (mesh3d::MAT_ROWS).
-const MAT_ROWS: u32 = 34u;
+const MAT_ROWS: u32 = 36u;
 // Rows per instance (pt.rs INST_ROWS).
 const INST_ROWS: u32 = 13u;
 // Rows per light (mesh3d::LROWS).

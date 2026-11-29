@@ -2110,3 +2110,54 @@ fn benchmark_traced_lists_of_400_layers() {
         eprintln!("round {round}: {:.2} ms a list; {} material rows in the lists, {} made anew", t.elapsed().as_secs_f64() * 250.0, rows, r.meshes.material_rows_made - made);
     }
 }
+
+fn cel_scene() -> Project {
+    scene(320, 240, json!({"environment": {"preset": "none"}, "lights": [{"from": [-1, 0, -0.4], "softness": 0}],
+        "layers": [
+            {"id": "back", "kind": "mesh", "mesh": {"type": "box", "size": [120, 120], "depth": 60}, "material": {"preset": "cel", "color": "#3070ff"},
+             "outline": {"width": 3, "color": "#000000"}, "transform": {"position": [200, 120], "z": 200}},
+            {"id": "ball", "kind": "mesh", "mesh": {"type": "sphere", "radius": 60}, "material": {"preset": "cel", "color": "#ff4020", "cel": {"bands": 3, "shade": "#401008"}},
+             "outline": {"width": 3, "color": "#000000", "crease": 0}, "transform": {"position": [130, 120]}}
+        ]}))
+}
+
+#[test]
+fn cel_paints_flat_bands_and_outlines_hide_behind_nearer_meshes() {
+    let img = render(&cel_scene(), 0.0);
+    // The ball: lit from the left, so its left is the full colour and its
+    // right the shade, in a few flat tones (not a gradient).
+    let (lit, shade) = (px(&img, 95, 120), px(&img, 170, 120));
+    assert!(lit[0] > 200 && lit[1] < 120, "lit side is the colour: {lit:?}");
+    assert!(shade[0] < 100, "far side is the shade: {shade:?}");
+    let mut tones = std::collections::HashSet::new();
+    for x in 80..180 {
+        let p = px(&img, x, 110);
+        if p[0] > 40 {
+            tones.insert(p);
+        }
+    }
+    // Three bands, plus anti-aliased edges between them.
+    assert!(tones.len() <= 14, "flat bands, not a gradient: {} tones", tones.len());
+    // Its silhouette is inked: dark px just inside its edge at the top.
+    let top = (55..65).map(|y| px(&img, 130, y)).filter(|p| p[0] < 40 && p[1] < 40 && p[2] < 40).count();
+    assert!(top >= 2, "the ball's outline at its top ({top} px)");
+    // The box behind: its outline shows where it is not covered...
+    let right = (255..265).map(|x| px(&img, x, 120)).filter(|p| p[0] < 40 && p[1] < 40 && p[2] < 40).count();
+    assert!(right >= 2, "the box's own edge is inked ({right} px)");
+    // ...and none of its lines cross the ball in front of it.
+    for (x, y) in [(150, 80), (160, 120), (150, 160), (165, 100)] {
+        let p = px(&img, x, y);
+        assert!(p[0] > 60, "a hidden line drew over the ball at {x},{y}: {p:?}");
+    }
+}
+
+#[test]
+fn gpu_matches_cpu_cel() {
+    crate::tests::assert_gpu_matches_cpu_within(&cel_scene(), &[0.0], 0.002);
+}
+
+#[test]
+#[ignore]
+fn dump_cel() {
+    render(&cel_scene(), 0.0).save(std::env::var("LAHZA_MESH_OUT").unwrap_or_else(|_| "/tmp/cel.png".into())).unwrap();
+}
