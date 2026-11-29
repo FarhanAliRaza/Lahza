@@ -2174,3 +2174,33 @@ fn gpu_matches_cpu_textures() {
     ]));
     assert_gpu_matches_cpu_within(&p, &[0.0], 0.002);
 }
+
+#[test]
+fn a_cached_comp_draws_once_and_looks_like_the_live_one() {
+    // A set (textured wall, inked path) panned and pushed in a little.
+    let set = |cache: bool| project(json!([
+        {"id": "bg", "kind": "shape", "shape": "rect", "size": [320, 180], "fill": "#202028", "transform": {"position": [160, 90]}},
+        {"id": "set", "kind": "comp", "cache": cache,
+         "transform": {"position": {"keys": [{"at": 0, "v": [150, 90]}, {"at": 1, "v": [171.3, 96.7]}]}, "scale": {"keys": [{"at": 0, "v": [1.02, 1.02]}, {"at": 1, "v": [1.15, 1.15]}]}},
+         "layers": [
+            {"id": "wall", "kind": "shape", "shape": "rect", "size": [180, 110], "fill": "#d9c9a0", "texture": {"kind": "stone", "scale": 12, "seed": 2}},
+            {"id": "line", "kind": "shape", "shape": "path", "d": {"points": [[-80, 40], [-20, 20], [40, 45], [90, 30]]},
+             "stroke": {"color": "#100808", "width": 4, "ink": {"seed": 3}}}
+         ]}
+    ]));
+    let (cached, live) = (Compiled::new(&set(true)), Compiled::new(&set(false)));
+    assert!(cached.errors.is_empty(), "{:?}", cached.errors);
+    let mut r = cpu();
+    let mut l = cpu();
+    for t in [0.0, 0.3, 0.6, 1.0] {
+        let (a, b) = (r.render(&cached, t), l.render(&live, t));
+        let mut sum = 0u64;
+        for (p, q) in a.pixels().zip(b.pixels()) {
+            sum += (0..3).map(|k| (p.0[k] as i32 - q.0[k] as i32).unsigned_abs() as u64).sum::<u64>();
+        }
+        let mean = sum as f64 / (320.0 * 180.0 * 3.0);
+        assert!(mean < 2.5, "t {t}: the cached set differs from the live one by {mean:.2} levels on average");
+    }
+    // Panned and pushed within a quarter octave: drawn once.
+    assert_eq!(r.stats.pictures, 1, "the set was drawn {} times", r.stats.pictures);
+}

@@ -1642,6 +1642,12 @@ pub struct Ink {
     /// (12 = on twos at 24 fps), like hand-inked cels; 0 holds it.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub boil: f64,
+    /// Boil through this many drawings in a loop, as an animator traces a
+    /// held cel two or three times (0: a new drawing every time). A
+    /// cached comp keeps each drawing, so a looping boil costs nothing
+    /// after the first round.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cycle: u32,
 }
 
 fn ink_taper() -> [f64; 2] {
@@ -1676,6 +1682,9 @@ pub struct Rough {
     /// Edge boil: recut this many times a second (0 holds it).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub boil: f64,
+    /// Loop this many cuts (0: a new one every time; see `Ink::cycle`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cycle: u32,
 }
 
 /// What a texture's marks depict.
@@ -1746,6 +1755,9 @@ pub struct Texture {
     /// Redraw (a new seed) this many times a second, like the ink boil.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub boil: f64,
+    /// Loop this many drawings (0: a new one every time; see `Ink::cycle`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cycle: u32,
     /// `scale`, `width` and `inset` in output px whatever the layer's scale
     /// or the camera's zoom (marks keep their density on screen).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2270,6 +2282,12 @@ fn is_one_f64(v: &f64) -> bool {
 pub struct CompLayer {
     #[serde(default)]
     pub layers: Vec<Layer>,
+    /// Draw the layers once as a picture and reuse it while they stay the
+    /// same (a set, a background): the camera may pan, zoom a little and
+    /// turn it without a redraw. 2D only (meshes and 3D layers inside are
+    /// drawn as usual).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache: bool,
 }
 
 /// Repeats its `layers` (drawn like a comp) once per point of `layout`;

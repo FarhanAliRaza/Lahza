@@ -287,6 +287,16 @@ Every field parameter and delta is animatable except `at`, `seed`,
 drawn. With opacity below 1, a blend mode, effects or a matte, the
 instancer is drawn as one picture (like a comp).
 
+A comp with `"cache": true` is drawn once as a picture (in its own space,
+at its size on screen rounded up a quarter octave, cropped to what can
+show) and reused while its layers stay the same: the camera can pan,
+push and turn across it without a redraw. Cache what holds still and is
+heavy to draw (a background of a hundred inked shapes), not what moves:
+a cached comp whose picture changes nearly every frame is drawn live
+again. A boil with `cycle` (2–3: the same few drawings in a loop, as an
+animator traces a held cel) lets a boiling set stay cached; each of its
+drawings is kept. Meshes and 3D layers inside are drawn live.
+
 Scenes may arrive with a transition centred on their cut:
 `"transition": {"type": "whip", "dur": "8f", "direction": "left"}`
 (`fade`, `push`, `slide`, `zoom`, `wipe`, `whip`).

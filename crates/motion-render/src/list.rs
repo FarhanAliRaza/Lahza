@@ -702,7 +702,7 @@ impl Builder<'_> {
         for (p, o, opacity, blend) in placed {
             let (outer, inner) = crate::mesh_ink::lines(&p, &depth, o.crease);
             let width = o.width * root.max_scale();
-            let ink = o.ink.unwrap_or(lahza_motion_core::document::Ink { taper: [width * 3.0, width * 3.0], pressure: 0.35, pressure_scale: 64.0, wobble: 0.5, wobble_scale: 40.0, seed: 0, fixed: true, boil: 0.0 });
+            let ink = o.ink.unwrap_or(lahza_motion_core::document::Ink { taper: [width * 3.0, width * 3.0], pressure: 0.35, pressure_scale: 64.0, wobble: 0.5, wobble_scale: 40.0, seed: 0, fixed: true, boil: 0.0, cycle: 0 });
             let mut outline = ink_wound(&outer, width, &ink, tolerance);
             outline.extend(ink_wound(&inner, width * o.inner.max(0.0), &lahza_motion_core::document::Ink { seed: ink.seed.wrapping_add(31), ..ink }, tolerance));
             let (first, count, b) = push_segments(&outline, true, &mut list.segments);
@@ -2334,6 +2334,7 @@ fn texture_outline(subpaths: &[path::Poly], tex: &lahza_motion_core::document::T
         seed: tex.seed,
         fixed: false,
         boil: 0.0,
+        cycle: 0,
     };
     let mut out = ink_wound(&marks.strokes, tex.width, &ink, tolerance);
     for ((x, y), r) in marks.dots {

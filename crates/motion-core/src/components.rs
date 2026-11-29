@@ -193,7 +193,7 @@ pub fn expand_project(project: &crate::document::Project, errors: &mut Vec<Strin
                     errors.push(format!("{}: {e}", layer.id));
                     Vec::new()
                 });
-                layer.kind = LayerKind::Comp(crate::document::CompLayer { layers: children });
+                layer.kind = LayerKind::Comp(crate::document::CompLayer { layers: children, cache: false });
             } else if let Some(children) = layer.children_mut() {
                 expand(children, ctx, errors);
             }

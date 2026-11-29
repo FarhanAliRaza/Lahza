@@ -563,6 +563,10 @@ pub struct CLayer {
     parent: Option<usize>,
     follow: Option<CFollow>,
     hidden: bool,
+    /// A comp drawn once as a picture and reused (`CompLayer::cache`).
+    cached: bool,
+    /// Whether its pictures are being reused (`cached_comp`).
+    cache_guard: std::sync::Mutex<CacheGuard>,
     kind: CKind,
     /// A body of the scene's simulation: the bake places it.
     body: Option<Box<sim::CBody>>,
@@ -1305,6 +1309,8 @@ impl<'a> Compiler<'a> {
             parent,
             follow,
             hidden: c.hidden,
+            cached: matches!(&layer.kind, LayerKind::Comp(c) if c.cache),
+            cache_guard: Default::default(),
             kind,
             body: self.body(c, id, shift),
             herd: None,
@@ -2038,6 +2044,207 @@ impl Compiled {
     }
 }
 
+/// A cached comp (`CompLayer::cache`) as an image of a picture of its
+/// children, drawn in the comp's own space (no camera) at its scale on
+/// screen rounded up to a quarter octave: while the children stay the
+/// same, panning, turning and zooming within the step reuse the picture.
+/// `None` (draw it as usual) when something inside needs the camera:
+/// meshes or 3D layers.
+#[allow(clippy::too_many_arguments)]
+fn cached_comp(l: &CLayer, t: f64, tc: f64, step: Option<Step>, space: &Space, matrix: Proj, opacity: f64, effects: &[EffectState], matte: &Option<Box<MatteState>>) -> Option<LayerState> {
+    if l.cache_guard.lock().map_or(true, |g| g.off) {
+        return None;
+    }
+    let scale = 2f64.powf((matrix.max_scale().max(1e-6).log2() * 4.0).ceil() / 4.0);
+    let ct = sim::child_time(l, t, tc, space);
+    let local = |world: Mat4| Space { world, three_d: false, flat: Affine::IDENTITY, ..*space };
+    let mut kids = Vec::new();
+    emit(l.children(), ct, step, &local(Mat4::scale(scale, scale, 1.0)), 1.0, &mut kids);
+    fn needs_camera(layers: &[LayerState]) -> bool {
+        layers.iter().any(|l| l.view.is_some() || matches!(&l.content, Content::Group(c) if needs_camera(c)))
+    }
+    if kids.is_empty() || has_meshes(&kids) || needs_camera(&kids) {
+        return None;
+    }
+    // Everything's box; anything of unknown size (text) is drawn live.
+    let mut b: Option<[f64; 4]> = None;
+    for k in &kids {
+        let kb = picture_bounds(k)?;
+        b = Some(match b {
+            None => kb,
+            Some(b) => [b[0].min(kb[0]), b[1].min(kb[1]), b[2].max(kb[2]), b[3].max(kb[3])],
+        });
+    }
+    // A margin for strokes, ink and blur past the shapes' own bounds.
+    let b = b?;
+    let pad = 8.0 + 3.0 * scale;
+    let b = [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad];
+    // Only what can show: the canvas seen through the comp (in picture
+    // px). The window drawn is a little larger and kept while the view
+    // stays inside it (a push in, a drift), so the camera moving does not
+    // make new pictures; where the window lies changes only which pixels
+    // are kept, not their values.
+    let b = match matrix.inverse() {
+        Some(inv) => {
+            let (cw, ch) = (space.cam.centre.0 * 2.0, space.cam.centre.1 * 2.0);
+            let corners = [(0.0, 0.0), (cw, 0.0), (cw, ch), (0.0, ch)].map(|(x, y)| inv.apply(x, y));
+            let v = [
+                corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min) * scale,
+                corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min) * scale,
+                corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max) * scale,
+                corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max) * scale,
+            ];
+            let mut g = l.cache_guard.lock().ok()?;
+            let window = match g.window {
+                Some((w, s)) if s == scale && w[0] <= v[0] && w[1] <= v[1] && w[2] >= v[2] && w[3] >= v[3] => w,
+                _ => {
+                    let (mx, my) = ((v[2] - v[0]) * 0.12, (v[3] - v[1]) * 0.12);
+                    let w = [((v[0] - mx) / 64.0).floor() * 64.0, ((v[1] - my) / 64.0).floor() * 64.0, ((v[2] + mx) / 64.0).ceil() * 64.0, ((v[3] + my) / 64.0).ceil() * 64.0];
+                    g.window = Some((w, scale));
+                    w
+                }
+            };
+            [b[0].max(window[0]), b[1].max(window[1]), b[2].min(window[2]), b[3].min(window[3])]
+        }
+        None => b,
+    };
+    let (x0, y0) = (b[0].floor(), b[1].floor());
+    let (w, h) = (b[2].ceil() - x0, b[3].ceil() - y0);
+    if w < 1.0 || h < 1.0 {
+        // Nothing of it can show.
+        return Some(LayerState { id: l.id.clone(), matrix, opacity: 0.0, blend: l.blend, effects: Vec::new(), matte: None, content: Content::Group(Vec::new()), view: None });
+    }
+    if !(w >= 1.0 && h >= 1.0 && w <= 8192.0 && h <= 8192.0) {
+        return None;
+    }
+    // What the picture shows, so a change redraws it.
+    struct Hash(crate::sim::Fnv);
+    impl std::fmt::Write for Hash {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.bytes(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut hash = Hash(crate::sim::Fnv::default());
+    let _ = std::fmt::Write::write_fmt(&mut hash, format_args!("{x0} {y0} {w} {h} {kids:?}"));
+    // The children moved onto the window: one group (no second evaluation).
+    let layers = vec![LayerState { id: l.id.clone(), matrix: Proj::from(Affine::translate(-x0, -y0)), opacity: 1.0, blend: Blend::Normal, effects: Vec::new(), matte: None, content: Content::Group(kids), view: None }];
+    // Something inside moves every frame: a picture per frame costs more
+    // than drawing it live, so stop.
+    if let Ok(mut g) = l.cache_guard.lock() {
+        if !g.saw(hash.0 .0) {
+            if std::env::var_os("LAHZA_MOTION_STATS").is_some() {
+                eprintln!("stats: cached comp '{}' changes nearly every frame: drawn live from {t:.2}s (cache only what holds still)", l.id);
+            }
+            return None;
+        }
+    }
+    // One picture per drawing: a boil that loops finds its drawings kept.
+    let name: Arc<str> = format!("cache:{}:{:x}", l.id, hash.0 .0).into();
+    PICTURES.with(|p| p.borrow_mut().push(Arc::new(Picture { name: name.clone(), key: hash.0 .0, width: w as u32, height: h as u32, layers })));
+    let (dw, dh) = (w / scale, h / scale);
+    Some(LayerState {
+        id: l.id.clone(),
+        matrix: matrix.then(Affine::translate(x0 / scale + dw / 2.0, y0 / scale + dh / 2.0)),
+        opacity,
+        blend: l.blend,
+        effects: effects.to_vec(),
+        matte: matte.clone(),
+        content: Content::Image { src: name, size: Some(Vec2::new(dw, dh)) },
+        view: None,
+    })
+}
+
+/// A cached comp's recent pictures (keys), and whether each of its last
+/// frames needed a new one.
+#[derive(Default)]
+pub(crate) struct CacheGuard {
+    seen: std::collections::VecDeque<u64>,
+    fresh: std::collections::VecDeque<bool>,
+    off: bool,
+    /// The window of the comp last drawn (picture px) and its scale.
+    window: Option<([f64; 4], f64)>,
+}
+
+impl CacheGuard {
+    /// Notes a frame's picture; false once most recent frames have each
+    /// needed a new one (then it stays off).
+    fn saw(&mut self, key: u64) -> bool {
+        let new = !self.seen.contains(&key);
+        if new {
+            self.seen.push_back(key);
+            if self.seen.len() > 16 {
+                self.seen.pop_front();
+            }
+        }
+        self.fresh.push_back(new);
+        if self.fresh.len() > 24 {
+            self.fresh.pop_front();
+        }
+        if self.fresh.len() == 24 && self.fresh.iter().filter(|&&f| f).count() >= 18 {
+            self.off = true;
+        }
+        !self.off
+    }
+}
+
+/// A layer's box on its target, for a cached comp's picture: paths by
+/// their outline (padded by stroke, rough edges and effects), groups by
+/// their children; `None` when it cannot be known (text).
+fn picture_bounds(l: &LayerState) -> Option<[f64; 4]> {
+    let effects_pad: f64 = l
+        .effects
+        .iter()
+        .map(|e| match e {
+            EffectState::Blur { sigma, .. } => 3.0 * sigma,
+            EffectState::Shadow { offset, sigma, .. } => offset.x().abs().max(offset.y().abs()) + 3.0 * sigma,
+            EffectState::Glow { sigma, .. } => 3.0 * sigma,
+            _ => 0.0,
+        })
+        .sum();
+    let grow = |b: [f64; 4], p: f64| [b[0] - p, b[1] - p, b[2] + p, b[3] + p];
+    let b = match &l.content {
+        Content::Group(children) => {
+            let mut b: Option<[f64; 4]> = None;
+            for c in children {
+                let mut c = c.clone();
+                c.matrix = l.matrix.then(c.matrix);
+                let cb = picture_bounds(&c)?;
+                b = Some(match b {
+                    None => cb,
+                    Some(b) => [b[0].min(cb[0]), b[1].min(cb[1]), b[2].max(cb[2]), b[3].max(cb[3])],
+                });
+            }
+            b?
+        }
+        Content::Shape(s) if s.shape == crate::document::ShapeKind::Path => {
+            let m = s.path.as_ref()?;
+            let polys = crate::path::morph(m, 1.0).ok()?;
+            let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for (pts, _) in &polys {
+                for &(x, y) in pts {
+                    let (x, y) = l.matrix.apply(x, y);
+                    b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                }
+            }
+            if !b[0].is_finite() {
+                return Some([0.0; 4]);
+            }
+            let stroke = s.stroke.map_or(0.0, |(_, w)| w) * 1.5 + s.rough.map_or(0.0, |r| r.amount * 2.0);
+            grow(b, stroke * l.matrix.max_scale())
+        }
+        _ => crate::check::bounds(l, None)?,
+    };
+    Some(grow(b, effects_pad))
+}
+
+/// Which drawing of a boil shows at `t`: a new one every 1 / `boil` s,
+/// looping through `cycle` of them when it is not 0.
+pub(crate) fn boil_step(t: f64, boil: f64, cycle: u32) -> u32 {
+    let k = (t * boil).floor() as i64;
+    if cycle > 0 { k.rem_euclid(cycle as i64) as u32 } else { k as u32 }
+}
+
 fn has_meshes(layers: &[LayerState]) -> bool {
     layers.iter().any(|l| match &l.content {
         Content::Mesh(_) => true,
@@ -2416,6 +2623,12 @@ fn layer(layers: &[CLayer], i: usize, tc: f64, inherited: Option<Step>, space: &
         layer(layers, mi, tc, inherited, space, 1.0, cache, true, &mut src);
         Box::new(MatteState { mode, source: src.pop() })
     });
+    if l.cached && !three_d && l.herd.is_none() && matrix.is_affine() && matches!(l.kind, CKind::Comp(_)) {
+        if let Some(state) = cached_comp(l, t, tc, step, space, matrix, parent_opacity * own_opacity, &effects, &matte) {
+            out.push(state);
+            return;
+        }
+    }
     let content = match &l.kind {
         CKind::Comp(_) | CKind::Instancer(_) => {
             // Children (or copies) paint straight into `out` unless the
@@ -2471,7 +2684,7 @@ fn layer(layers: &[CLayer], i: usize, tc: f64, inherited: Option<Step>, space: &
             .map(|style| match style.ink {
                 // Line boil: a new drawing of the line every 1/boil s.
                 Some(ink) if ink.boil > 0.0 => {
-                    let k = (t * ink.boil).floor() as i64 as u32;
+                    let k = boil_step(t, ink.boil, ink.cycle);
                     Arc::new(crate::document::StrokeStyle { ink: Some(crate::document::Ink { seed: ink.seed.wrapping_add(k.wrapping_mul(7919)), ..ink }), ..(*style).clone() })
                 }
                 _ => style,
@@ -2484,8 +2697,8 @@ fn layer(layers: &[CLayer], i: usize, tc: f64, inherited: Option<Step>, space: &
                 warp: f.warp.at(t),
                 warp_scale: f.warp_scale.at(t).max(1e-3),
             }),
-            rough: s.rough.map(|r| if r.boil > 0.0 { crate::document::Rough { seed: r.seed.wrapping_add(((t * r.boil).floor() as i64 as u32).wrapping_mul(104_729)), ..r } } else { r }),
-            texture: s.texture.iter().map(|x| if x.boil > 0.0 { crate::document::Texture { seed: x.seed.wrapping_add(((t * x.boil).floor() as i64 as u32).wrapping_mul(15_485_863)), ..*x } } else { *x }).collect(),
+            rough: s.rough.map(|r| if r.boil > 0.0 { crate::document::Rough { seed: r.seed.wrapping_add(boil_step(t, r.boil, r.cycle).wrapping_mul(104_729)), ..r } } else { r }),
+            texture: s.texture.iter().map(|x| if x.boil > 0.0 { crate::document::Texture { seed: x.seed.wrapping_add(boil_step(t, x.boil, x.cycle).wrapping_mul(15_485_863)), ..*x } } else { *x }).collect(),
         }),
         CKind::Text(tx) => Content::Text(text_state(tx, t)),
         CKind::Mesh(m) => match &l.rope {

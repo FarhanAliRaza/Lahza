@@ -225,8 +225,11 @@ impl Renderer {
             self.images.insert_picture(&picture.name, &image);
             self.pictures.insert(picture.name.clone(), picture.key);
             self.stats.pictures += 1;
+            if std::env::var_os("LAHZA_MOTION_STATS").is_some() {
+                eprintln!("stats: picture {} {}×{} drawn in {:.0} ms", picture.name, picture.width, picture.height, started.elapsed().as_secs_f64() * 1000.0);
+            }
             if let Some(p) = self.profile.as_mut() {
-                p.add("pictures (a crowd's far agents)", started.elapsed());
+                p.add("pictures (cached comps, a crowd's far agents)", started.elapsed());
             }
         }
     }

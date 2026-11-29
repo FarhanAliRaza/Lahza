@@ -1201,7 +1201,7 @@ impl CMesh {
             lighting: None,
             skin: self.skin.as_ref().map(|(index, ids, blend)| Arc::new(SkinPose { index: *index, blend: *blend, ids: ids.clone(), joints: Vec::new() })),
             outline: self.outline.map(|o| match o.ink {
-                Some(ink) if ink.boil > 0.0 => crate::document::MeshOutline { ink: Some(crate::document::Ink { seed: ink.seed.wrapping_add(((t * ink.boil).floor() as i64 as u32).wrapping_mul(7919)), ..ink }), ..o },
+                Some(ink) if ink.boil > 0.0 => crate::document::MeshOutline { ink: Some(crate::document::Ink { seed: ink.seed.wrapping_add(crate::compile::boil_step(t, ink.boil, ink.cycle).wrapping_mul(7919)), ..ink }), ..o },
                 _ => o,
             }),
         }

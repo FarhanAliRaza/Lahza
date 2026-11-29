@@ -109,6 +109,11 @@ These held across references and are worth checking first:
   `cover` 0.3–0.5: marks gather in a crescent on the side away from
   `light`, following the outline, which is what turns a flat shape into a
   form. Keep one light direction for the whole shot.
+- **Lines boil in a loop.** Give `ink`, `rough` and `texture` boils a
+  `cycle` of 2–3: the same few drawings in turn read as a hand-traced
+  held cel, and a heavy background in a `cache: true` comp then draws
+  each drawing once for the whole shot instead of every frame. Keep what
+  moves (birds, smoke, flags) out of a cached comp.
 - **Rim light carries the night.** A bright warm edge on every silhouette
   (`rim`) separates the cast from a blue background better than any shading.
 - **Shoot close.** Most frames of a strong short are close-ups and mediums
