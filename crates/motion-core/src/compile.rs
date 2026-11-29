@@ -1865,6 +1865,16 @@ impl Compiled {
         frame
     }
 
+    /// The flat camera of the scene showing timeline time `t`: the scene's
+    /// id, the scene point at the canvas centre, zoom and roll (degrees).
+    pub fn flat_camera(&self, t: f64) -> Option<(Arc<str>, Vec2, f64, f64)> {
+        let scene = self.scene_at(t)?;
+        let tc = t + scene.pre_roll;
+        let (w, h) = (self.settings.width as f64, self.settings.height as f64);
+        let center = scene.camera_position.as_ref().map(|p| p.at(tc)).unwrap_or(Vec2::new(w / 2.0, h / 2.0));
+        Some((scene.id.clone(), center, scene.camera_zoom.at(tc), scene.camera_rotation.at(tc)))
+    }
+
     fn camera(&self, scene: &CScene, tc: f64) -> Space {
         let (w, h) = (self.settings.width as f64, self.settings.height as f64);
         let zoom = scene.camera_zoom.at(tc);

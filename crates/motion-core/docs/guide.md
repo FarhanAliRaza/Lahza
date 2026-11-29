@@ -34,7 +34,8 @@
    [Breakdown](#breakdown-before-building-a-shot) below, or the MCP prompt
    `breakdown`.
 5. **Build** with `edit_apply`, one scene at a time, as the breakdown
-   says. Batches are atomic and undoable (`history`). Geometry is built,
+   says; frame each shot with `frame` (see
+   [Framing by intent](#framing-by-intent)). Batches are atomic and undoable (`history`). Geometry is built,
    never traced from a reference (see [No tracing](#no-tracing-as-content)).
 6. **Review**: `check` (no errors, sync drift ≤ ±1 f, no `tracing`
    warnings, every craft warning — `first_frame_empty` and
@@ -194,6 +195,30 @@ it, and then only as they use it:
 After the first render, name every default the film used anyway, from
 this list or not, write it on the film's `BANNED:` line in the visual
 script, and fix it. The list grows with every film.
+
+## Framing by intent
+
+Never guess camera numbers. Say what the shot is and let `frame` (CLI
+`lahza motion frame`) work the camera out from where the layer is drawn:
+
+- `shot`: how much of the frame height the layer fills: `ecu` 1.1, `cu`
+  0.55, `mcu` 0.42 (pass a **head**), `medium` 0.7, `full` 0.85, `wide`
+  0.35 (pass a **body** or a group), or a number.
+- `place`: where its centre sits ([fx, fy]). By default a head sits on the
+  upper third and a figure a little below the centre; with `facing` the
+  subject goes to the opposite third so it has room to look into.
+- `move`: `push`, `pull` (by `amount`, default 0.2), `drift-left`,
+  `drift-right`, `crane-up`, `crane-down` (by `amount` of the frame),
+  `punch` (a 25% snap in at `punch`), to `until`; `handheld` adds a sway.
+
+```json
+{"layer": "olga-head", "at": "line:s03", "shot": "cu", "facing": "right",
+ "move": "push", "amount": 0.25, "until": "line:s04", "handheld": true, "apply": true}
+```
+
+It writes keys on the scene camera. Frame every shot this way first, then
+look at the `review` sheet: a subject that is too small or centred by
+accident is the most common sign of a guessed camera.
 
 ## Breakdown (before building a shot)
 

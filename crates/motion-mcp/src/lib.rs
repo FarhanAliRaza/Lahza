@@ -27,6 +27,9 @@ Usage:
   lahza motion track <video> (--color HEX [--tolerance N] [--region x,y,w,h] | --point x,y | --box x,y,w,h)
                     [--from S] [--to S] [--keys [--scale S] [--at S] [--layer ID]]
   lahza motion fit <samples.json> [--fps N]   samples [[t, value], …], or a track output (fits its x/y)
+  lahza motion frame <project> --layer ID [--shot ecu|cu|mcu|medium|full|wide|N] [--at REF] [--place fx,fy] [--facing left|right]
+                    [--move push|pull|drift-left|drift-right|crane-up|crane-down|punch [--amount A] [--until REF] [--punch REF]] [--handheld] [--apply]
+                    frame a shot by intent: the camera that makes the layer fill the shot, placed on the thirds, with a move
   lahza motion strip <project|video> [--from REF] [--count N] [--every N] [--width PX] [--columns N] [--against REF.mp4 [--offset S]] [-o strip.png]
                     motion collage: consecutive frames, each with Δ (change since the frame before), a reference strip below
   lahza motion measure <video> motion [--against REF.mp4 [--offset S]]   change per frame, drawings per second, holds
@@ -241,6 +244,32 @@ fn motion(tb: &mut Toolbox, args: &[String]) -> Result<(), String> {
             if r["drift"].as_u64().unwrap_or(0) > 0 {
                 return Err("events drift from their markers".into());
             }
+        }
+        "frame" => {
+            let mut a = json!({"project": need()?, "layer": flag(args, "--layer").ok_or("frame needs --layer ID")?});
+            for f in ["shot", "facing", "move", "ease"] {
+                if let Some(v) = flag(args, &format!("--{f}")) {
+                    a[f] = v.parse::<f64>().map(|x| json!(x)).unwrap_or_else(|_| json!(v));
+                }
+            }
+            for f in ["at", "until", "punch"] {
+                if let Some(v) = flag(args, &format!("--{f}")) {
+                    a[f] = v.parse::<f64>().map(|x| json!(x)).unwrap_or_else(|_| json!(v));
+                }
+            }
+            if let Some(v) = flag(args, "--amount") {
+                a["amount"] = json!(v.parse::<f64>().map_err(|e| format!("--amount: {e}"))?);
+            }
+            if let Some(v) = flag(args, "--place") {
+                a["place"] = json!(v.split(',').map(|x| x.trim().parse::<f64>().unwrap_or(0.5)).collect::<Vec<_>>());
+            }
+            if has(args, "--handheld") {
+                a["handheld"] = json!(true);
+            }
+            if has(args, "--apply") {
+                a["apply"] = json!(true);
+            }
+            print(&tb.call("frame", a)?.json);
         }
         "strip" => {
             let src = args.get(1).ok_or("strip needs <project|video>")?;

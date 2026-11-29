@@ -254,6 +254,17 @@ pub fn tool_defs() -> Vec<ToolDef> {
             read_only: true,
         },
         ToolDef {
+            name: "frame",
+            description: "Frame a shot by intent instead of camera numbers: measures where `layer` (a head for close-ups, a body for mediums and wides) is drawn at `at`, and sets the scene camera so it fills a share of the frame (`shot`: ecu 1.1, cu 0.55, mcu 0.42, medium 0.7, full 0.85, wide 0.35 of the frame height, or a number) with its centre at `place` ([fx, fy], default: a head on the upper third, a figure a little below centre; with `facing` left/right it sits on the opposite third so it has room to look into). `move` then animates the camera to `until` (default the scene's end): push (in by `amount`, default 0.2), pull, drift-left, drift-right, crane-up, crane-down (by `amount` of the frame), punch (a 25% snap in at `punch`), and `handheld` adds a small sway. Returns the camera keys as `set` ops on the scene camera; apply=true applies them.",
+            schema: obj(json!({"layer": {"type": "string"}, "at": time, "shot": {"description": "ecu | cu | mcu | medium | full | wide, or the share of the frame height the layer fills"},
+                "place": {"type": "array", "items": {"type": "number"}, "description": "[fx, fy] where the layer's centre sits, 0..1"},
+                "facing": {"type": "string", "enum": ["left", "right"], "description": "the way the subject looks: it is placed on the opposite third"},
+                "move": {"type": "string", "enum": ["none", "push", "pull", "drift-left", "drift-right", "crane-up", "crane-down", "punch"]},
+                "amount": {"type": "number"}, "until": time, "punch": time, "handheld": {"type": "boolean"}, "ease": {"type": "string"},
+                "apply": {"type": "boolean"}}), &["layer"]),
+            read_only: false,
+        },
+        ToolDef {
             name: "strip",
             description: "Motion collage: consecutive frames in a grid, each labelled with its frame, time and Δ (how much the picture changed since the frame before it: mean |Δ luma| at 72 px, 0–255). Use it to see motion that single snapshots hide: a held face, a puppet that only blinks, a camera push too slow to see, a whip that covers instead of carries, animation on twos (Δ alternating high/low). From a project (`project`, rendered) or a `video`; `against` adds a reference video's strip below at the same frame rate (from + `offset`) so the two read row by row. Returns the sheet and the Δ series with its median and held tiles.",
             schema: obj(json!({"video": {"type": "string", "description": "a video instead of the project"},
@@ -534,6 +545,7 @@ impl Toolbox {
             "fit_camera" => self.fit_camera(&args),
             "measure" => self.measure(&args),
             "strip" => self.strip(&args),
+            "frame" => self.frame(&args),
             "render" => self.render(&args),
             "render_status" => self.render_status(&args),
             "history" => self.history(&args),
@@ -1600,6 +1612,152 @@ impl Toolbox {
             },
             other => return Err(format!("measure: kind '{other}': cuts, events, ink, captions, curve or motion")),
         };
+        Ok(Output::json(out))
+    }
+
+    fn frame(&mut self, args: &Value) -> ToolResult {
+        use lahza_motion_core::compile::{Content, FrameState, LayerState};
+        let dir = self.dir(args)?;
+        let compiled = self.compiled(&dir);
+        let id = get_str(args, "layer").ok_or("frame needs \"layer\"")?.to_string();
+        let t = match args.get("at") {
+            Some(v) => self.resolve_time(&dir, v)?.1,
+            None => compiled.scenes.first().map(|s| s.start).unwrap_or(0.0),
+        };
+        let (scene, center, zoom, _roll) = compiled.flat_camera(t).ok_or("frame: no scene at that time")?;
+        let (w, h) = (compiled.settings.width as f64, compiled.settings.height as f64);
+        // The layer alone, on a clear ground, at quarter size: its drawn box.
+        let mut state = compiled.frame(t);
+        fn find(layers: &[LayerState], id: &str) -> Option<LayerState> {
+            for l in layers {
+                if &*l.id == id {
+                    return Some(l.clone());
+                }
+                if let Content::Group(children) = &l.content {
+                    if let Some(found) = find(children, id) {
+                        // Children carry their own full matrices; keep the
+                        // parents' opacity out of the measure.
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let subject = find(&state.layers, &id).ok_or_else(|| format!("frame: no layer '{id}' visible at {t:.2}s"))?;
+        let one = FrameState { layers: vec![LayerState { opacity: 1.0, ..subject }], background: lahza_motion_core::value::Color([0.0; 4]), pictures: std::mem::take(&mut state.pictures), ..state };
+        const MEASURE: f64 = 0.25;
+        let renderer = self.renderer(&dir);
+        renderer.set_scale(MEASURE);
+        let img = renderer.try_render_states(&[one]);
+        renderer.set_scale(1.0);
+        let img = img?;
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for (x, y, p) in img.enumerate_pixels() {
+            if p[3] > 24 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if x1 < x0 {
+            return Err(format!("frame: '{id}' draws nothing at {t:.2}s"));
+        }
+        // Canvas box → scene box through the camera at `at`.
+        let to_world = |cx: f64, cy: f64| ((cx - w / 2.0) / zoom + center.x(), (cy - h / 2.0) / zoom + center.y());
+        let (wx0, wy0) = to_world(x0 as f64 / MEASURE, y0 as f64 / MEASURE);
+        let (wx1, wy1) = to_world((x1 + 1) as f64 / MEASURE, (y1 + 1) as f64 / MEASURE);
+        let (bw, bh) = ((wx1 - wx0).max(1.0), (wy1 - wy0).max(1.0));
+        let subject_c = ((wx0 + wx1) / 2.0, (wy0 + wy1) / 2.0);
+        let shot = args.get("shot").cloned().unwrap_or(json!("medium"));
+        let (fill, head) = match &shot {
+            Value::Number(n) => (n.as_f64().unwrap_or(0.6), false),
+            Value::String(name) => match name.as_str() {
+                "ecu" | "extreme-close-up" => (1.1, true),
+                "cu" | "close-up" => (0.55, true),
+                "mcu" | "medium-close-up" => (0.42, true),
+                "medium" => (0.7, false),
+                "full" => (0.85, false),
+                "wide" => (0.35, false),
+                other => return Err(format!("frame: shot '{other}': ecu, cu, mcu, medium, full, wide or a number")),
+            },
+            _ => (0.6, false),
+        };
+        let mut place = [0.5, if head { 0.38 } else { 0.54 }];
+        match get_str(args, "facing") {
+            Some("right") => place[0] = 1.0 / 3.0,
+            Some("left") => place[0] = 2.0 / 3.0,
+            _ => {}
+        }
+        if let Some(p) = args.get("place").and_then(Value::as_array) {
+            if let (Some(a), Some(b)) = (p.first().and_then(Value::as_f64), p.get(1).and_then(Value::as_f64)) {
+                place = [a, b];
+            }
+        }
+        // Zoom so the box fills `fill` of the frame height (and never more
+        // than the width allows), centred at `place`.
+        let z = (fill * h / bh).min(if fill < 1.0 { 0.95 * w / bw } else { f64::MAX });
+        let cam_for = |z: f64, place: [f64; 2]| [subject_c.0 - (place[0] - 0.5) * w / z, subject_c.1 - (place[1] - 0.5) * h / z];
+        let start = cam_for(z, place);
+        let until = match args.get("until") {
+            Some(v) => self.resolve_time(&dir, v)?.1,
+            None => compiled.scenes.iter().find(|s| *s.id == *scene).map(|s| s.end).unwrap_or(t + 2.0),
+        };
+        let amount = get_f64(args, "amount");
+        let ease = get_str(args, "ease").unwrap_or("glide").to_string();
+        let mv = get_str(args, "move").unwrap_or("none");
+        let r = |v: f64| (v * 100.0).round() / 100.0;
+        let mut pos_keys = vec![json!({"at": r(t), "v": [r(start[0]), r(start[1])]})];
+        let mut zoom_keys = vec![json!({"at": r(t), "v": r(z)})];
+        match mv {
+            "none" => {}
+            "push" | "pull" => {
+                let k = 1.0 + amount.unwrap_or(0.2);
+                let z1 = if mv == "push" { z * k } else { z / k };
+                let c1 = cam_for(z1, place);
+                pos_keys.push(json!({"at": r(until), "v": [r(c1[0]), r(c1[1])], "ease": ease}));
+                zoom_keys.push(json!({"at": r(until), "v": r(z1), "ease": ease}));
+            }
+            "drift-left" | "drift-right" | "crane-up" | "crane-down" => {
+                let a = amount.unwrap_or(0.12);
+                let (dx, dy) = match mv {
+                    "drift-left" => (-a * w / z, 0.0),
+                    "drift-right" => (a * w / z, 0.0),
+                    "crane-up" => (0.0, -a * h / z),
+                    _ => (0.0, a * h / z),
+                };
+                pos_keys.push(json!({"at": r(until), "v": [r(start[0] + dx), r(start[1] + dy)], "ease": ease}));
+            }
+            "punch" => {
+                let p = match args.get("punch") {
+                    Some(v) => self.resolve_time(&dir, v)?.1,
+                    None => (t + until) / 2.0,
+                };
+                let z1 = z * 1.25;
+                let c1 = cam_for(z1, place);
+                pos_keys.push(json!({"at": r(p), "v": [r(start[0]), r(start[1])], "ease": "linear"}));
+                zoom_keys.push(json!({"at": r(p), "v": r(z), "ease": "linear"}));
+                pos_keys.push(json!({"at": r(p + 0.1), "v": [r(c1[0]), r(c1[1])], "ease": "snap"}));
+                zoom_keys.push(json!({"at": r(p + 0.1), "v": r(z1), "ease": "snap"}));
+            }
+            other => return Err(format!("frame: move '{other}'")),
+        }
+        let mut position = json!({"keys": pos_keys});
+        if args.get("handheld").and_then(Value::as_bool).unwrap_or(false) {
+            position["add"] = json!([{"type": "wiggle", "hz": 0.9, "amp": r(6.0 / z), "seed": 7}]);
+        }
+        let ops = vec![
+            json!({"op": "set", "target": format!("{scene}.camera.position"), "value": position}),
+            json!({"op": "set", "target": format!("{scene}.camera.zoom"), "value": if zoom_keys.len() > 1 { json!({"keys": zoom_keys}) } else { zoom_keys[0]["v"].clone() }}),
+        ];
+        let mut out = json!({"scene": &*scene, "layer": id, "at": r(t), "subject_box": [r(wx0), r(wy0), r(bw), r(bh)],
+            "fills": r(fill), "zoom": r(z), "camera": [r(start[0]), r(start[1])], "ops": ops});
+        if args.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+            let mut call = args.clone();
+            call["ops"] = out["ops"].clone();
+            let applied = self.edit_apply(&call)?;
+            out["applied"] = applied.json;
+        }
         Ok(Output::json(out))
     }
 

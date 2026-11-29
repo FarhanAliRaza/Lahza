@@ -1065,3 +1065,43 @@ fn review_renders_scenes_cuts_phone_and_motion_sheets() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn frame_puts_a_layer_where_the_shot_says() {
+    let (mut tb, dir) = toolbox("frame");
+    tb.call("project_create", json!({"path": "film", "duration": 2, "width": 640, "height": 360})).unwrap();
+    tb.call("edit_apply", json!({"ops": [
+        {"op": "add_scene", "id": "s1", "start": 0, "background": "#000000"},
+        {"op": "add", "id": "head", "kind": "shape", "shape": "rect", "size": [60, 80], "fill": "#ff0000", "transform": {"position": [120, 260]}}
+    ]})).unwrap();
+    let box_of = |img: &image::RgbaImage| {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, p) in img.enumerate_pixels() {
+            if p[0] > 128 && p[1] < 64 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        (x0 as f64, y0 as f64, (x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64)
+    };
+    // Half the frame height, centred.
+    let out = tb.call("frame", json!({"layer": "head", "shot": 0.5, "place": [0.5, 0.5], "apply": true})).unwrap().json;
+    assert!(out["applied"].is_object(), "{out:#}");
+    let shot = tb.call("snapshot", json!({"at": [0.5], "width": 640})).unwrap();
+    let img = image::load_from_memory(&shot.images[0]).unwrap().to_rgba8();
+    let (x, y, w, h) = box_of(&img);
+    assert!((h - 180.0).abs() < 6.0, "height {h}");
+    assert!(((x + w / 2.0) - 320.0).abs() < 6.0 && ((y + h / 2.0) - 180.0).abs() < 6.0, "centre {}, {}", x + w / 2.0, y + h / 2.0);
+    // Facing right: on the left third, with room to look into.
+    tb.call("frame", json!({"layer": "head", "shot": "cu", "facing": "right", "apply": true})).unwrap();
+    let img = image::load_from_memory(&tb.call("snapshot", json!({"at": [0.5], "width": 640})).unwrap().images[0]).unwrap().to_rgba8();
+    let (x, _, w, _) = box_of(&img);
+    assert!(((x + w / 2.0) - 640.0 / 3.0).abs() < 8.0, "centre x {}", x + w / 2.0);
+    // A push ends tighter than it starts.
+    let out = tb.call("frame", json!({"layer": "head", "shot": "medium", "move": "push", "amount": 0.3, "until": 2.0})).unwrap().json;
+    let keys = out["ops"][1]["value"]["keys"].as_array().unwrap();
+    assert!(keys[1]["v"].as_f64().unwrap() > keys[0]["v"].as_f64().unwrap() * 1.25, "{out:#}");
+    std::fs::remove_dir_all(&dir).ok();
+}
