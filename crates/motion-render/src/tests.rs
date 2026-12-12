@@ -92,6 +92,30 @@ fn rendering_is_deterministic_and_held_frames_are_cached() {
 }
 
 #[test]
+fn cpu_export_prepares_each_frame_once_including_holds() {
+    let p = project(json!([{"id": "dot", "kind": "shape", "shape": "circle", "size": 30, "fill": "#ff7700",
+        "transform": {"position": {"keys": [{"at": 0, "v": [20, 90]}, {"at": 1, "v": [300, 90]}]}}}]));
+    let c = Compiled::new(&p);
+    let mut single = cpu();
+    let mut sequence = Renderer::new(None, RenderOptions { backend: Backend::Cpu, profile: true, ..Default::default() });
+    let times = [0.0, 0.25, 0.25, 0.5, 1.0];
+    let mut frames = Vec::new();
+    for t in times {
+        frames.extend(sequence.push(&c, t).unwrap());
+    }
+    while let Some(frame) = sequence.pop().unwrap() {
+        frames.push(frame);
+    }
+    assert_eq!(frames.len(), times.len());
+    for (frame, t) in frames.iter().zip(times) {
+        assert!(*frame == single.render(&c, t), "out of order at {t}");
+    }
+    assert_eq!(sequence.stats.cached, 1);
+    assert_eq!(sequence.stats.frames, times.len() as u64);
+    assert_eq!(sequence.profile.unwrap().frames, times.len() as u64);
+}
+
+#[test]
 fn blur_spreads_and_keeps_energy() {
     let layers = |blur: f64| json!([{"id": "r", "kind": "shape", "shape": "rect", "size": [60, 60], "fill": "#ffffff",
         "effects": [{"type": "blur", "radius": blur}], "transform": {"position": [160, 90]}}]);
@@ -853,6 +877,48 @@ fn video_footage_frames_trim_speed_loop_remap() {
 }
 
 #[test]
+fn direct_rgba_tiles_match_the_float_compositor() {
+    // Partial tiles at both edges, a late translucent pixel (the first
+    // rows of its tile are opaque), and a caption on top of the plate.
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (w, h) = (67, 45);
+    let plate = RgbaImage::from_fn(w, h, |x, y| {
+        image::Rgba([(x * 17) as u8, (y * 31) as u8, 73, if (x, y) == (2, 15) { 74 } else { 255 }])
+    });
+    plate.save(dir.join("f1.png")).unwrap();
+    let mut renderer = Renderer::new(Some(dir), RenderOptions { backend: Backend::Cpu, ..Default::default() });
+    for (kind, path) in [("video", "f#.png"), ("image", "f1.png")] {
+        for (x, opacity) in [(33.5, 1.0), (33.5, 0.6), (33.75, 1.0)] {
+            let mut p = project(json!([
+                {"id": "plate", "kind": kind, "src": path, "transform": {"position": [x, 22.5], "opacity": opacity}},
+                {"id": "label", "kind": "text", "text": "A", "size": 10, "transform": {"position": [40, 26]}}
+            ]));
+            p.settings.width = w;
+            p.settings.height = h;
+            p.settings.background = lahza_motion_core::value::Color::parse("#7050509a").unwrap();
+            let c = Compiled::new(&p);
+            assert!(c.errors.is_empty(), "{:?}", c.errors);
+            let (lists, _) = renderer.prepare(&[c.frame(0.0)], 0.0).unwrap();
+            let list = &lists[0];
+            assert!(list.groups.is_empty() && !list.prims.is_empty());
+            let sources = raster::Sources { atlas: &renderer.fonts.atlas, images: &renderer.images.texels, groups: &[], footage: &renderer.footage.dynamic, ops: &list.ops };
+            let mut floats = vec![[0.0; 4]; (w * h) as usize];
+            let mut expected = vec![0; floats.len() * 4];
+            let mut actual = vec![0; expected.len()];
+            raster::raster(list, &list.main(), &sources, &mut floats, raster::Write::Replace, 1);
+            raster::resolve(&floats, &mut expected, 1);
+            raster::raster_rgba(list, &sources, &mut actual, 3);
+            assert!(actual == expected, "{kind}, x={x}, opacity={opacity}");
+            if x == 33.5 && opacity == 1.0 {
+                assert_eq!(&actual[..4], &plate.as_raw()[..4]);
+                assert_ne!(actual[(2 + 15 * w as usize) * 4 + 3], 74);
+            }
+        }
+    }
+}
+
+#[test]
 fn image_sequences_and_alpha_video() {
     let dir = std::env::temp_dir().join(format!("lahza-seq-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("shot")).unwrap();
@@ -881,6 +947,51 @@ fn image_sequences_and_alpha_video() {
 }
 
 #[test]
+fn sequence_export_reads_only_the_selected_frames_in_timeline_order() {
+    if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    // With the trim and looping, the chosen range uses 4, 6, 8, 2, 4.
+    // None of the odd frames or the trimmed head should be requested.
+    for n in 0..10 {
+        let path = dir.join(format!("p{n}.png"));
+        let color = match n {
+            2 => [255, 255, 255],
+            4 => [255, 0, 0],
+            6 => [0, 255, 0],
+            8 => [0, 0, 255],
+            _ => {
+                std::fs::write(path, b"unreadable").unwrap();
+                continue;
+            }
+        };
+        image::RgbImage::from_pixel(320, 180, image::Rgb(color)).save(path).unwrap();
+    }
+    let p = project(json!([{"id": "group", "kind": "comp", "layers": [
+        {"id": "v", "kind": "video", "src": "p#.png", "fps": 30, "mute": true, "loop": true, "trim": 2.0 / 30.0,
+            "transform": {"position": [160, 90]}}
+    ]}]));
+    let options = export::ExportOptions {
+        output: dir.join("result.mp4"), quality: export::Quality::Final, range: Some((2.0 / 30.0, 12.0 / 30.0)), audio: false,
+        render: RenderOptions { backend: Backend::Cpu, profile: true, ..Default::default() },
+        renderer: None, samples: None, denoise: true, scale: 1.0, every: 2, fast: false,
+    };
+    let r = export::export(&p, &Compiled::new(&p), dir, &options, &export::Progress::default()).unwrap();
+    assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+    assert_eq!(r.frames, 5);
+    let profile = r.profile.unwrap();
+    assert_eq!(profile["frames"], 5);
+    assert_eq!(profile["footage_frames_decoded"], 4, "the final source image was cached");
+    let decoded = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&r.output)
+        .args(["-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).output().unwrap();
+    assert!(decoded.status.success());
+    let colors: Vec<_> = decoded.stdout.chunks_exact(3).map(|rgb| [rgb[0] > 128, rgb[1] > 128, rgb[2] > 128]).collect();
+    assert_eq!(colors, [[true, false, false], [false, true, false], [false, false, true], [true; 3], [true, false, false]]);
+}
+
+#[test]
 fn export_mixes_footage_audio() {
     let dir = std::env::temp_dir().join(format!("lahza-footage-audio-{}", std::process::id()));
     if !rgb_video(&dir) {
@@ -901,6 +1012,60 @@ fn export_mixes_footage_audio() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn remix_copies_the_video_and_uses_the_export_audio_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let source = dir.join("red.mp4");
+    if !ffmpeg(&[
+        "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+        "-c:v", "libx264", "-c:a", "aac", source.to_str().unwrap(),
+    ]) {
+        return;
+    }
+    let mut p = project(json!([]));
+    p.settings.duration = 3.0;
+    p.audio.sfx = serde_json::from_value(json!([
+        {"path": "red.mp4", "at": 0.25, "gain_db": -4.5, "trim": 0.1, "fade_in": 0.2}
+    ])).unwrap();
+    let c = Compiled::new(&p);
+    let mut options = export::ExportOptions {
+        output: dir.join("full.mp4"), quality: export::Quality::Final, range: None, audio: true,
+        render: RenderOptions { backend: Backend::Cpu, ..Default::default() },
+        renderer: None, samples: None, denoise: true, scale: 1.0, every: 1, fast: false,
+    };
+    let progress = export::Progress::default();
+    let full = export::export(&p, &c, dir, &options, &progress).unwrap();
+    options.output = dir.join("mix.mp4");
+    let copy = export::remix(&p, &c, dir, &source, &options, &progress).unwrap();
+    assert_eq!(copy.cached_frames, 90);
+    assert_eq!(progress.fraction(), 1.0);
+    let hash = |file: &Path, stream: &str| {
+        let r = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(file)
+            .args(["-map", stream, "-c", "copy", "-f", "hash", "-hash", "sha256", "-"]).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        r.stdout
+    };
+    assert_eq!(hash(&copy.output, "0:v"), hash(&source, "0:v"));
+    assert_ne!(hash(&copy.output, "0:a"), hash(&source, "0:a"));
+    assert_eq!(hash(&copy.output, "0:a"), hash(&full.output, "0:a"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&copy.output), mode(&full.output));
+        std::fs::set_permissions(&copy.output, std::fs::Permissions::from_mode(0o600)).unwrap();
+        export::remix(&p, &c, dir, &source, &options, &progress).unwrap();
+        assert_eq!(mode(&copy.output), 0o600);
+    }
+    let saved = std::fs::read(&copy.output).unwrap();
+    p.settings.duration = 2.0;
+    assert!(export::remix(&p, &Compiled::new(&p), dir, &source, &options, &progress).is_err());
+    assert!(std::fs::read(&copy.output).unwrap() == saved);
+    options.output = source.clone();
+    assert!(export::remix(&p, &c, dir, &source, &options, &progress).unwrap_err().contains("different output"));
+}
 
 /// A quick check renders every Nth frame at a fraction of the size, and
 /// plays them at fps / N, so the clip keeps the project's timing.
@@ -917,9 +1082,13 @@ fn quick_exports_skip_frames_and_shrink() {
     let c = Compiled::new(&p);
     let out = dir.join("quick.mp4");
     let options = export::ExportOptions { output: out.clone(), quality: export::Quality::Final, range: None, audio: false,
-        render: RenderOptions { backend: Backend::Cpu, ..Default::default() }, renderer: None, samples: None, denoise: true, scale: 0.5, every: 4, fast: false };
+        render: RenderOptions { backend: Backend::Cpu, profile: true, ..Default::default() }, renderer: None, samples: None, denoise: true, scale: 0.5, every: 4, fast: false };
     let report = export::export(&p, &c, &dir, &options, &export::Progress::default()).unwrap();
     assert_eq!(report.frames, 15, "60 frames, every 4th");
+    let profile = report.profile.unwrap();
+    assert_eq!(profile["frames"], 15);
+    assert!(profile["setup_ms"].as_f64().unwrap() > 0.0);
+    assert!(profile["cpu"].as_array().unwrap().iter().any(|row| row["stage"] == "finish encoding"));
     let info = crate::footage::probe(&out).unwrap();
     assert_eq!((info.width, info.height), (160, 90));
     assert!((info.duration - 2.0).abs() < 0.1, "the clip keeps the project's length: {}", info.duration);
@@ -1980,6 +2149,34 @@ fn depth_of_field_blur_levels_off_far_away() {
 }
 
 
+#[test]
+fn queued_gpu_fallback_preserves_frame_order_and_counts() {
+    let p = project(json!([{"id": "r", "kind": "shape", "shape": "rect", "size": [80, 40], "fill": "#ff0000",
+        "transform": {"position": {"keys": [{"at": 0, "v": [60, 90]}, {"at": 1, "v": [260, 90]}]}}}]));
+    let c = Compiled::new(&p);
+    let mut r = Renderer::new(None, RenderOptions { backend: Backend::Auto, profile: true, ..Default::default() });
+    let Some(gpu) = r.gpu.as_mut() else { return };
+    assert!(gpu.tracer_for_tests().is_none(), "a raster export needs no trace pipelines");
+    r.fail_gpu = 2;
+    let mut reference = cpu();
+    let times = [0.0, 0.5, 0.5, 1.0];
+    let mut frames = Vec::new();
+    for t in times {
+        frames.extend(r.push(&c, t).unwrap());
+    }
+    while let Some(frame) = r.pop().unwrap() {
+        frames.push(frame);
+    }
+    assert!(!r.is_gpu());
+    assert_eq!(frames.len(), times.len());
+    for (frame, t) in frames.iter().zip(times) {
+        assert!(*frame == reference.render(&c, t), "out of order at {t}");
+    }
+    assert_eq!(r.stats.cached, 1);
+    assert_eq!(r.stats.frames, times.len() as u64);
+    assert_eq!(r.profile.unwrap().frames, times.len() as u64);
+}
+
 /// A lost GPU device is replaced and the frame tried again; if that fails
 /// too the CPU takes over. Either way it is reported, never silent.
 #[test]
@@ -2070,7 +2267,7 @@ fn motion_blur_takes_the_samples_the_motion_needs() {
         let c = Compiled::new(&p);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
         let mut r = Renderer::new(None, RenderOptions { backend: Backend::Cpu, scale, ..Default::default() });
-        r.sample_states(&c, 0.5).len()
+        r.sample_states(&c, 0.5).states.len()
     };
     // (At 30 fps a 180° shutter is open 1/60 s; the samples span 7/8 of it.)
     let moving = |px_per_s: f64| json!([{"id": "r", "kind": "shape", "shape": "rect", "size": [20, 40], "fill": "#ffffff",

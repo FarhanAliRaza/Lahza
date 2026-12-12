@@ -3752,9 +3752,11 @@ dependencies = [
  "lahza-motion-core",
  "libloading 0.8.9",
  "naga",
+ "rayon",
  "rustybuzz 0.20.1",
  "serde",
  "serde_json",
+ "tempfile",
  "ttf-parser 0.25.1",
  "unicode-bidi",
 ]

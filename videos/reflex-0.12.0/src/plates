@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--resume" ) ]]; then
+    echo "Usage: src/plates [--resume]" >&2
+    exit 2
+fi
+# A restart of the same build can avoid loading Blender at all for
+# finished shots, including the supersampled cover.
+complete=""
+if [[ "${1:-}" == "--resume" ]]; then
+    complete="$(PYTHONPATH=src python3 - <<'PY'
+from timeline import JACKET, ROOT, SESSION_CUT, SHOTS
+
+assets = ROOT / "assets"
+shots = {name: range(1, end - start + 1) for name, start, end in SHOTS if name != "nine"}
+shots[JACKET] = [2 if SESSION_CUT else 3]
+
+def present(path):
+    return path.is_file() and path.stat().st_size > 100
+
+print(" ".join(
+    name for name, frames in shots.items()
+    if present(assets / f"{name}.blend")
+    and all(present(assets / "plates" / name / f"f_{frame:04}.png") for frame in frames)
+))
+PY
+)"
+fi
+
+render_shot() {
+    if [[ " $complete " == *" $1 "* ]]; then
+        echo "Already rendered $1"
+    else
+        src/shot "$@"
+    fi
+}
+
+if [[ "${REFLEX_EDIT:-}" == "sessions" ]]; then
+    scenes=(renew fields stream gauge folio dial sign)
+else
+    scenes=(folio dial hero lock fields stream gauge sign)
+fi
+for scene in "${scenes[@]}"; do
+    case "$scene" in
+        folio) samples=44 ;;
+        dial) samples=28 ;;
+        hero|lock) samples=40 ;;
+        renew) samples=52 ;;
+        fields) samples=38 ;;
+        stream) samples=32 ;;
+        gauge) samples=30 ;;
+        sign) samples=34 ;;
+    esac
+    render_shot "$scene" --final --save --samples "$samples" --skip
+done
+if [[ "${REFLEX_EDIT:-}" == "sessions" ]]; then
+    render_shot seal --final --save --pct 200 --samples 92 --frames 2
+else
+    render_shot jacket --final --save --pct 200 --samples 96 --frames 3
+fi

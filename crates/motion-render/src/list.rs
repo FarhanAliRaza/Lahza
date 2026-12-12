@@ -1813,14 +1813,23 @@ fn canvas_bounds(item: &Item) -> [f64; 4] {
 /// Appends prims and their per-tile index lists for one target.
 fn bin(list: &mut DisplayList, target: &Target, which: u32, prims: Vec<(Prim, [f64; 4])>) {
     let n = target.tiles() as usize;
-    let mut per_tile: Vec<Vec<u32>> = vec![Vec::new(); n];
+    // Record horizontal spans in painter's order, counting each tile's
+    // entries. A full-frame plate used to allocate a Vec for every tile.
+    let mut cursors = vec![0u32; n];
+    let mut spans = Vec::new();
+    let mut add = |span: std::ops::Range<usize>, index: u32| {
+        for count in &mut cursors[span.clone()] {
+            *count += 1;
+        }
+        spans.push((span, index));
+    };
     for (prim, b) in prims {
         if !(b[2] > 0.0 && b[3] > 0.0 && b[0] < target.width as f64 && b[1] < target.height as f64) {
             continue;
         }
         if let Some(parts) = split_path(list, target, &prim, b) {
             for (tile, part) in parts {
-                per_tile[tile].push(list.prims.len() as u32);
+                add(tile..tile + 1, list.prims.len() as u32);
                 list.prims.push(part);
             }
             continue;
@@ -1836,15 +1845,25 @@ fn bin(list: &mut DisplayList, target: &Target, which: u32, prims: Vec<(Prim, [f
             list.mesh_draws.push(MeshDraw { prim: index, target: which, rect });
         }
         for ty in ty0..=ty1.min(target.tiles_y - 1) {
-            for tx in tx0..=tx1.min(target.tiles_x - 1) {
-                per_tile[(ty * target.tiles_x + tx) as usize].push(index);
-            }
+            let row = ty * target.tiles_x;
+            add((row + tx0) as usize..(row + tx1 + 1) as usize, index);
         }
     }
-    for tile in per_tile {
-        list.ranges.push(list.indices.len() as u32);
-        list.ranges.push(tile.len() as u32);
-        list.indices.extend(tile);
+    // Prefix sums give both the ranges and the next write per tile.
+    let mut end = list.indices.len() as u32;
+    list.ranges.reserve(2 * n);
+    for cursor in &mut cursors {
+        let count = *cursor;
+        *cursor = end;
+        list.ranges.extend([end, count]);
+        end += count;
+    }
+    list.indices.resize(end as usize, 0);
+    for (span, index) in spans {
+        for cursor in &mut cursors[span] {
+            list.indices[*cursor as usize] = index;
+            *cursor += 1;
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::font::{ATLAS_SIZE, SPREAD};
 use crate::list::*;
+use rayon::prelude::*;
 
 pub struct Sources<'a> {
     pub atlas: &'a [u8],
@@ -804,27 +805,78 @@ pub enum Write {
 
 /// Rasterises one target of `list` into `out` (width × height, premultiplied).
 pub fn raster(list: &DisplayList, target: &Target, src: &Sources, out: &mut [[f32; 4]], write: Write, threads: usize) {
-    let w = target.width as usize;
-    let rows_per_band = TILE as usize * w;
-    let bands: Vec<(usize, &mut [[f32; 4]])> = out.chunks_mut(rows_per_band).enumerate().collect();
-    let threads = threads.max(1);
-    let per_thread = bands.len().div_ceil(threads).max(1);
-    let mut bands = bands;
-    std::thread::scope(|scope| {
-        while !bands.is_empty() {
-            let chunk: Vec<_> = bands.drain(..per_thread.min(bands.len())).collect();
-            scope.spawn(move || {
-                for (ty, band) in chunk {
-                    raster_band(list, target, src, ty as u32, band, write);
-                }
-            });
+    rows(out, TILE as usize * target.width as usize, threads, |ty, band| raster_band(list, target, src, ty as u32, Band::Float(band, write)));
+}
+
+/// For a single shutter sample, resolve the main target while each tile is
+/// still hot. Groups and motion blur need the intermediate float pixels.
+pub(crate) fn raster_rgba(list: &DisplayList, src: &Sources, out: &mut [u8], threads: usize) {
+    let target = list.main();
+    rows(bytemuck::cast_slice_mut(out), TILE as usize * target.width as usize, threads, |ty, band| raster_band(list, &target, src, ty as u32, Band::Rgba(band)));
+}
+
+enum Band<'a> {
+    Float(&'a mut [[f32; 4]], Write),
+    Rgba(&'a mut [[u8; 4]]),
+}
+
+/// Share workers across frames and passes. Captions often occupy just a
+/// few consecutive bands, so let idle workers take those rows as needed.
+fn rows<T: Send>(out: &mut [T], width: usize, threads: usize, draw: impl Fn(usize, &mut [T]) + Sync) {
+    let n = out.len().div_ceil(width);
+    if threads <= 1 || n <= 1 {
+        for (y, row) in out.chunks_mut(width).enumerate() {
+            draw(y, row);
+        }
+        return;
+    }
+    // When the caller asks for fewer workers than the pool has, limit
+    // the number of independent jobs to that many.
+    let per = if threads < rayon::current_num_threads() { n.div_ceil(threads) } else { 1 };
+    out.par_chunks_mut(width * per).enumerate().for_each(|(job, chunk)| {
+        for (i, row) in chunk.chunks_mut(width).enumerate() {
+            draw(job * per + i, row);
         }
     });
 }
 
-fn raster_band(list: &DisplayList, target: &Target, src: &Sources, ty: u32, band: &mut [[f32; 4]], write: Write) {
+/// A tile covered only by unmodified, pixel-for-pixel footage or a still.
+/// Premultiplied and straight bytes agree exactly when every pixel is opaque.
+fn copy_opaque(prim: &Prim, src: &Sources, target: &Target, out: &mut [[u8; 4]], x: u32, y: u32, cols: u32) -> bool {
+    if !matches!(prim.kind, [PRIM_IMAGE, SOURCE_FOOTAGE | SOURCE_POOL, 0, 0])
+        || prim.paint[3].to_bits() != 0
+        || prim.inv_x != [1.0, 0.0, 0.0, 1.0]
+        || prim.inv_y != [0.0, 1.0, 0.0, 1.0]
+        || prim.inv_w[..3] != [0.0, 0.0, 1.0]
+        || prim.geom[..2] != [target.width as f32, target.height as f32]
+    {
+        return false;
+    }
+    let pixels = if prim.kind[1] == SOURCE_FOOTAGE { src.footage } else { src.images };
+    let w = target.width as usize;
+    let start = prim.geom2[0].to_bits() as usize + (y * target.width + x) as usize;
+    for (row, dest) in out.chunks_exact_mut(w).enumerate() {
+        let from = start + row * w;
+        let input = &pixels[from..from + cols as usize];
+        if input.iter().any(|p| p >> 24 != 255) {
+            // The regular path overwrites the whole tile, including any
+            // rows already copied.
+            return false;
+        }
+        let dest = &mut dest[x as usize..(x + cols) as usize];
+        #[cfg(target_endian = "little")]
+        dest.copy_from_slice(bytemuck::cast_slice(input));
+        #[cfg(target_endian = "big")]
+        for (d, p) in dest.iter_mut().zip(input) {
+            *d = p.to_le_bytes();
+        }
+    }
+    true
+}
+
+fn raster_band(list: &DisplayList, target: &Target, src: &Sources, ty: u32, mut band: Band) {
     let w = target.width;
-    let rows = (band.len() as u32) / w;
+    let rows = TILE.min(target.height - ty * TILE);
     // One tile at a time, one primitive at a time across the tile: the
     // primitive's data stays hot and flat images take a tight loop.
     let mut tile = [[0.0f32; 4]; (TILE * TILE) as usize];
@@ -836,6 +888,11 @@ fn raster_band(list: &DisplayList, target: &Target, src: &Sources, ty: u32, band
         let x0 = tx * TILE;
         let cols = TILE.min(w - x0);
         let y0 = ty * TILE;
+        if let (Band::Rgba(out), [i]) = (&mut band, indices) {
+            if copy_opaque(&list.prims[*i as usize], src, target, out, x0, y0, cols) {
+                continue;
+            }
+        }
         let n = (rows * TILE) as usize;
         // Only normal blending: composite front to back and stop once the
         // whole tile is opaque, so what is hidden (backgrounds under a
@@ -895,14 +952,16 @@ fn raster_band(list: &DisplayList, target: &Target, src: &Sources, ty: u32, band
             }
         }
         for y in 0..rows {
-            let row = &mut band[(y * w + x0) as usize..(y * w + x0 + cols) as usize];
+            let row = (y * w + x0) as usize..(y * w + x0 + cols) as usize;
             let from = &tile[(y * TILE) as usize..(y * TILE + cols) as usize];
-            match write {
-                Write::Replace => row.copy_from_slice(from),
-                Write::Accumulate(k) => {
-                    for (o, c) in row.iter_mut().zip(from) {
+            match &mut band {
+                Band::Rgba(out) => resolve_part(from, bytemuck::cast_slice_mut(&mut out[row])),
+                Band::Float(out, Write::Replace) => out[row].copy_from_slice(from),
+                Band::Float(out, Write::Accumulate(k)) => {
+                    let weight = *k;
+                    for (o, c) in out[row].iter_mut().zip(from) {
                         for i in 0..4 {
-                            o[i] += c[i] * k;
+                            o[i] += c[i] * weight;
                         }
                     }
                 }
@@ -1109,35 +1168,24 @@ pub fn blur(buf: &mut [[f32; 4]], offset: usize, w: usize, h: usize, sigma: f32,
     let region = &mut buf[offset..offset + w * h];
     let mut tmp = vec![[0.0f32; 4]; w * h];
     let pass = |src: &[[f32; 4]], dst: &mut [[f32; 4]], horizontal: bool| {
-        let rows: Vec<(usize, &mut [[f32; 4]])> = dst.chunks_mut(w).enumerate().collect();
-        let per = rows.len().div_ceil(threads.max(1)).max(1);
-        let mut rows = rows;
-        std::thread::scope(|scope| {
-            while !rows.is_empty() {
-                let chunk: Vec<_> = rows.drain(..per.min(rows.len())).collect();
-                let weights = &weights;
-                scope.spawn(move || {
-                    for (y, row) in chunk {
-                        for (x, o) in row.iter_mut().enumerate() {
-                            let mut acc = [0.0f32; 4];
-                            for (k, wt) in weights.iter().enumerate() {
-                                let d = k as i32 - radius;
-                                let (mut sx, mut sy) = if horizontal { (x as i32 + d, y as i32) } else { (x as i32, y as i32 + d) };
-                                if clamp {
-                                    sx = sx.clamp(0, w as i32 - 1);
-                                    sy = sy.clamp(0, h as i32 - 1);
-                                } else if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
-                                    continue;
-                                }
-                                let s = src[sy as usize * w + sx as usize];
-                                for i in 0..4 {
-                                    acc[i] += s[i] * wt;
-                                }
-                            }
-                            *o = acc;
-                        }
+        rows(dst, w, threads, |y, row| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let mut acc = [0.0f32; 4];
+                for (k, wt) in weights.iter().enumerate() {
+                    let d = k as i32 - radius;
+                    let (mut sx, mut sy) = if horizontal { (x as i32 + d, y as i32) } else { (x as i32, y as i32 + d) };
+                    if clamp {
+                        sx = sx.clamp(0, w as i32 - 1);
+                        sy = sy.clamp(0, h as i32 - 1);
+                    } else if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                        continue;
                     }
-                });
+                    let s = src[sy as usize * w + sx as usize];
+                    for i in 0..4 {
+                        acc[i] += s[i] * wt;
+                    }
+                }
+                *o = acc;
             }
         });
     };
@@ -1148,11 +1196,7 @@ pub fn blur(buf: &mut [[f32; 4]], offset: usize, w: usize, h: usize, sigma: f32,
 /// Premultiplied float → straight RGBA8.
 pub fn resolve(src: &[[f32; 4]], out: &mut [u8], threads: usize) {
     let per = src.len().div_ceil(threads.max(1)).max(1);
-    std::thread::scope(|scope| {
-        for (src, out) in src.chunks(per).zip(out.chunks_mut(per * 4)) {
-            scope.spawn(move || resolve_part(src, out));
-        }
-    });
+    src.par_chunks(per).zip(out.par_chunks_mut(per * 4)).for_each(|(src, out)| resolve_part(src, out));
 }
 
 fn resolve_part(src: &[[f32; 4]], out: &mut [u8]) {

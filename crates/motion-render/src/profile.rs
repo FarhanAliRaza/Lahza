@@ -16,6 +16,11 @@ pub(crate) const COUNT_EVERY: u64 = 64;
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
     pub frames: u64,
+    /// One-time export setup before the frame timer (including device
+    /// creation, pipeline compilation, encoder selection and audio inputs).
+    pub setup: Duration,
+    /// Actual source frames decoded, excluding cache hits.
+    pub footage_frames: u64,
     /// CPU stages, ms summed over the frames.
     pub cpu: BTreeMap<String, f64>,
     /// GPU passes by name, ms summed over the frames.
@@ -136,7 +141,7 @@ impl Profile {
         };
         // Shares of the top-level stages (nested ones are part of theirs).
         let cpu_total: f64 = self.cpu.iter().filter(|(k, _)| !k.contains('›')).map(|(_, v)| v).sum();
-        let gpu_total: f64 = self.gpu.values().sum();
+        let gpu_total = self.gpu.values().fold(0.0, |total, ms| total + ms);
         let density: u64 = self.layers.values().map(|l| l.density).sum();
         let hits: u64 = self.layers.values().map(|l| l.hits).sum();
         let mut layers: Vec<_> = self.layers.iter().collect();
@@ -150,6 +155,8 @@ impl Profile {
             .collect();
         json!({
             "frames": self.frames,
+            "setup_ms": round(self.setup.as_secs_f64() * 1000.0),
+            "footage_frames_decoded": self.footage_frames,
             "cpu_ms_per_frame": round(cpu_total / frames),
             "gpu_ms_per_frame": round(gpu_total / frames),
             "cpu": table(&self.cpu, cpu_total),
@@ -166,6 +173,12 @@ impl Profile {
     pub fn summary(&self) -> Vec<String> {
         let frames = self.frames.max(1) as f64;
         let mut out = vec![format!("profile: {} frames", self.frames)];
+        if !self.setup.is_zero() {
+            out.push(format!("setup before rendering ({:.1} ms)", self.setup.as_secs_f64() * 1000.0));
+        }
+        if self.footage_frames > 0 {
+            out.push(format!("{} footage frames decoded", self.footage_frames));
+        }
         let mut section = |title: &str, m: &BTreeMap<String, f64>, top_only_total: bool| {
             let total: f64 = m.iter().filter(|(k, _)| !top_only_total || !k.contains('›')).map(|(_, v)| v).sum();
             out.push(format!("{title} ({:.1} ms/frame)", total / frames));
@@ -176,7 +189,9 @@ impl Profile {
             }
         };
         section("CPU stages", &self.cpu, true);
-        section("GPU passes", &self.gpu, false);
+        if !self.gpu.is_empty() {
+            section("GPU passes", &self.gpu, false);
+        }
         if self.pool.capacity > 0 {
             let mb = |b: u64| b as f64 / (1 << 20) as f64;
             let p = self.pool;

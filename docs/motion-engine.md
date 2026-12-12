@@ -52,6 +52,30 @@ lahza motion snapshot promo.lahza --sheet -o sheet.png
 lahza motion render promo.lahza -o promo.mp4          # --draft, --from/--to, --no-audio
 ```
 
+### Profiling exports and changing a soundtrack
+
+```bash
+lahza motion render promo.lahza --profile -o picture.mp4 > render.json
+lahza motion render effects.lahza --video-from picture.mp4 -o effects.mp4
+```
+
+`--profile` prints timings to stderr and includes them in the JSON report.
+`seconds` covers the frame loop through encoder shutdown. `profile.setup_ms`
+measures device creation, encoder selection and input preparation separately.
+Rows containing `›` are included in their parent. The footage wait measures
+time on the rendering thread, so decoding that overlaps drawing can be
+nearly invisible there. `footage_frames_decoded` counts source frames.
+
+Use `--video-from` (the render tool's `video_from`) only when the picture is
+locked. It copies the selected H.264 video stream and mixes the current
+project's audio into a separate MP4. It checks size, frame rate, duration
+and frame count. It ignores all visual edits, including text, and cannot
+tell whether two projects look alike. Use a normal export after a visual
+change. Ranges, draft quality and picture overrides require a normal export.
+
+The [Reflex export benchmark](motion-export-performance.md) includes
+measurements, comparison commands and checks for frame and audio timing.
+
 ## Timing model in one paragraph
 
 A key is a *move* that arrives at its value. Without `dur` it is a classic
@@ -228,6 +252,12 @@ Limits:
 ## 3D with Blender
 
 `blender_run` runs Blender headless. It takes an agent-written `bpy` script and/or a `.blend` file, and renders a transparent PNG sequence into `assets/blender/<name>/`. A `video` layer then places it, so 3D assets composite with type, shapes, effects, mattes and 2.5D layers in one timeline. Blender handles real 3D (geometry, lights, materials); Lahza handles motion, timing and composition. Cycles works without a display. EEVEE is much faster with a GPU and a display.
+
+Final multi-frame Cycles jobs keep scene data between frames. On OptiX,
+the runner also enables GPU denoising when Blender exposes the setting.
+The report includes `blender.persistent_data` and `blender.denoising_use_gpu`.
+The supplied script runs after these defaults and can disable either option
+for large scenes or to reproduce a CPU-denoised reference.
 
 ## Compared with After Effects and browser editors
 

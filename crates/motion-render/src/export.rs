@@ -8,11 +8,12 @@ use crate::pt::TraceOptions;
 use crate::{RenderOptions, Renderer};
 use lahza_motion_core::compile::Compiled;
 use lahza_motion_core::document::{AudioClip, Project, RendererKind, Settings};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,8 +281,107 @@ fn audio_inputs(project: &Project, compiled: &Compiled, dir: &Path, start: f64) 
     (args, Some(parts.join(";")))
 }
 
+fn map_aac(cmd: &mut Command, filter: &str) {
+    cmd.args(["-filter_complex", filter, "-map", "0:v:0", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]);
+}
+
+/// Mix a new soundtrack against an explicitly chosen, finished video.
+/// The caller chooses the picture. Matching timings alone cannot tell us
+/// whether the project's layers or the assets on disk have changed.
+pub fn remix(project: &Project, compiled: &Compiled, dir: &Path, video: &Path, options: &ExportOptions, progress: &Progress) -> Result<ExportReport, String> {
+    let setup = Instant::now();
+    if !compiled.errors.is_empty() {
+        return Err(format!("the project has errors; run check: {}", compiled.errors.join("; ")));
+    }
+    if !options.audio || options.range.is_some() || options.quality != Quality::Final || options.every != 1 || options.scale != 1.0
+        || options.renderer.is_some() || options.samples.is_some() || options.fast || options.render.sky || !options.denoise
+    {
+        return Err("video_from uses the complete existing picture and new project audio. Remove range, quality and picture overrides".into());
+    }
+    if !options.output.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
+        return Err("video_from needs an MP4 output".into());
+    }
+    let source = video.canonicalize().map_err(|e| format!("{}: {e}", video.display()))?;
+    if options.output.canonicalize().is_ok_and(|p| p == source) {
+        return Err("choose a different output file to preserve the source video".into());
+    }
+    let fps = compiled.fps();
+    let frames = fps.nearest_frame(compiled.settings.duration).max(1) as u64;
+    let seconds = frames as f64 * fps.frame();
+    let width = compiled.settings.width.max(2) & !1;
+    let height = compiled.settings.height.max(2) & !1;
+    progress.total.store(frames, Ordering::Relaxed);
+    progress.done.store(0, Ordering::Relaxed);
+    progress.set_status("checking video");
+    let info = crate::footage::probe(&source)?;
+    if info.codec != "h264" || (info.width, info.height) != (width, height) || info.frames != frames
+        || (info.fps - fps.as_f64()).abs() > 1e-6 || (info.duration - seconds).abs() > 0.001
+    {
+        return Err(format!("video_from needs a matching H.264 export ({width}×{height}, {frames} frames at {}/{} fps)", fps.num, fps.den));
+    }
+    let (args, filter) = audio_inputs(project, compiled, dir, 0.0);
+    let filter = filter.ok_or("no project audio to mix")?;
+    let parent = options.output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // A failed remux must leave both the source and any earlier delivery intact.
+    let mut temp_builder = tempfile::Builder::new();
+    temp_builder.suffix(".mp4");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Match a normal FFmpeg export, without widening an existing
+        // destination's permissions. Creation still applies the umask.
+        let mode = match options.output.metadata() {
+            Ok(metadata) => metadata.permissions().mode() & 0o666,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o666,
+            Err(e) => return Err(e.to_string()),
+        };
+        temp_builder.permissions(std::fs::Permissions::from_mode(mode));
+    }
+    let temp = temp_builder.tempfile_in(parent).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(source).args(args);
+    map_aac(&mut cmd, &filter);
+    cmd.args(["-c:v", "copy", "-movflags", "+faststart", "-t", &format!("{seconds:.6}")]).arg(temp.path());
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    progress.set_status("copying video and mixing audio");
+    let started = Instant::now();
+    let output = cmd.output().map_err(|e| format!("cannot start ffmpeg: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    temp.persist(&options.output).map_err(|e| e.to_string())?;
+    let elapsed = started.elapsed();
+    progress.done.store(frames, Ordering::Relaxed);
+    progress.set_status("done");
+    let profile = options.render.profile.then(|| {
+        let mut p = crate::profile::Profile { frames, setup: started - setup, ..Default::default() };
+        p.add("copy video and mix audio", elapsed);
+        p.report()
+    });
+    Ok(ExportReport {
+        output: options.output.clone(),
+        frames,
+        seconds: elapsed.as_secs_f64(),
+        render_fps: frames as f64 / elapsed.as_secs_f64().max(1e-9),
+        realtime_factor: seconds / elapsed.as_secs_f64().max(1e-9),
+        backend: "Stream copy".into(),
+        encoder: "H.264 · copy".into(),
+        cached_frames: frames,
+        warnings: Vec::new(),
+        dropped: Vec::new(),
+        profile,
+    })
+}
+
 /// Renders and encodes. Blocks until done; poll `progress` from another thread.
 pub fn export(project: &Project, compiled: &Compiled, dir: &Path, options: &ExportOptions, progress: &Progress) -> Result<ExportReport, String> {
+    let setup = Instant::now();
     if !compiled.errors.is_empty() {
         return Err(format!("the project has errors; run check: {}", compiled.errors.join("; ")));
     }
@@ -341,7 +441,7 @@ pub fn export(project: &Project, compiled: &Compiled, dir: &Path, options: &Expo
         }
         _ => {
             if let Some(f) = &audio_filter {
-                cmd.args(["-filter_complex", f, "-map", "0:v", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]);
+                map_aac(&mut cmd, f);
             }
             let enc = encoder.clone().unwrap_or(Encoder::X264);
             configure_h264(&mut cmd, &enc, options.quality);
@@ -357,28 +457,62 @@ pub fn export(project: &Project, compiled: &Compiled, dir: &Path, options: &Expo
     cmd.arg(&options.output).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("cannot start ffmpeg: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("ffmpeg has no stdin")?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<image::RgbaImage>>(3);
+    let (recycle, returned) = std::sync::mpsc::sync_channel(1);
+    let cpu = !renderer.is_gpu();
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         for frame in rx {
-            stdin.write_all(&frame)?;
+            stdin.write_all(frame.as_raw())?;
+            // Whichever side gives up the last reference can reuse the
+            // pixels. Never hold up the writer for a spare buffer.
+            if cpu {
+                if let Some(image) = Arc::into_inner(frame) {
+                    let _ = recycle.try_send(image.into_raw());
+                }
+            }
         }
         Ok(())
     });
     progress.set_status(format!("rendering on {}", renderer.backend_label()));
     let started = Instant::now();
+    if let Some(p) = renderer.profile.as_mut() {
+        p.setup = started - setup;
+    }
     let mut failed = None;
     // Frames go in as they are begun and come out, in order, a frame or
     // two later: the GPU draws one while the next is built and recorded
     // (`Renderer::push`). After the last, the rest are taken.
     let mut times = (first..last).step_by(every as usize).map(|n| fps.time_of(n));
+    let ahead = (renderer.threads / 2).clamp(1, 6);
+    let mut reading = false;
+    let mut pending = VecDeque::new();
     loop {
         if progress.cancel.load(Ordering::Relaxed) {
             failed = Some("cancelled".to_string());
             break;
         }
-        let frame = match times.next() {
-            Some(t) => renderer.push(compiled, t),
-            None => match renderer.pop() {
+        if pending.is_empty() {
+            renderer.footage.finish_reads();
+        }
+        // Decode independent sequence files while earlier frames draw.
+        // Keep their actual samples, so neither evaluation nor source
+        // selection is repeated. Other projects go one frame at a time.
+        // At a hold or cut, draw the queued samples before looking ahead
+        // again. This also lets the first frame discover a new source.
+        while pending.is_empty() || (reading && pending.len() < ahead) {
+            let Some(t) = times.next() else { break };
+            let samples = renderer.sample_states(compiled, t);
+            reading = ahead > 1 && renderer.footage.prefetch(&samples.states, ahead);
+            pending.push_back(samples);
+        }
+        if cpu && renderer.scratch.rgba.is_empty() {
+            if let Ok(bytes) = returned.try_recv() {
+                renderer.scratch.rgba = bytes;
+            }
+        }
+        let frame = match pending.pop_front() {
+            Some(samples) => renderer.push_states(samples),
+            None => match renderer.pop_shared() {
                 Ok(None) => break,
                 taken => taken,
             },
@@ -392,12 +526,12 @@ pub fn export(project: &Project, compiled: &Compiled, dir: &Path, options: &Expo
             }
         };
         let frame = if frame.dimensions() != (w, h) {
-            image::imageops::resize(&frame, w, h, image::imageops::FilterType::Triangle)
+            Arc::new(image::imageops::resize(frame.as_ref(), w, h, image::imageops::FilterType::Triangle))
         } else {
             frame
         };
         let sending = Instant::now();
-        if tx.send(frame.into_raw()).is_err() {
+        if tx.send(frame).is_err() {
             failed = Some("ffmpeg stopped accepting frames".into());
             break;
         }
@@ -408,10 +542,14 @@ pub fn export(project: &Project, compiled: &Compiled, dir: &Path, options: &Expo
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
     renderer.flush_profile();
+    let finishing = Instant::now();
     drop(tx);
     let write_result = writer.join().map_err(|_| "writer thread panicked".to_string())?;
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     let seconds = started.elapsed().as_secs_f64();
+    if let Some(p) = renderer.profile.as_mut() {
+        p.stage("finish encoding", finishing);
+    }
     if let Some(reason) = failed {
         let _ = std::fs::remove_file(&options.output);
         let stderr = String::from_utf8_lossy(&output.stderr);

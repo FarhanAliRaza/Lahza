@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build renders proofs
+python_bin="${PYTHON:-.venv/bin/python}"
+if [[ "$#" -gt 1 || ( "$#" -eq 1 && "$1" != "--rebuild" ) ]]; then
+    echo "Usage: src/finish [--rebuild]" >&2
+    exit 2
+fi
+readarray -t settings < <("$python_bin" src/timeline.py)
+project_name="${settings[0]}"
+work="${settings[1]}"
+frames="${settings[2]}"
+mkdir -p "$work"
+if [[ "$#" -eq 0 && ( -d "$project_name.lahza" || -d "$project_name-SFX.lahza" ) ]]; then
+    echo "Existing timeline. Use src/render to export the current edit or src/finish --rebuild to regenerate it." >&2
+    exit 2
+fi
+"$python_bin" src/edit.py "$@"
+"$python_bin" src/edit.py --clean "$@"
+"$python_bin" src/cover.py
+for project in "$project_name" "$project_name-SFX"; do
+    src/film check "$project.lahza" --json --cpu >"$work/$project-check.json"
+    # Both projects were just built by edit.py. --clean changes only sound.
+    picture=()
+    if [[ "$project" == "$project_name-SFX" ]]; then
+        picture=(--video-from "renders/$project_name.mp4")
+    fi
+    src/render "$project.lahza" --cpu "${picture[@]}" -o "$work/$project.mp4" >"$work/$project-render.log" 2>&1 || {
+        tail -c 1500 "$work/$project-render.log" >&2
+        exit 1
+    }
+    mv "$work/$project.mp4" "renders/$project.mp4"
+    tail -n 10 "$work/$project-render.log"
+done
+src/film review "$project_name.lahza" --cpu -o "proofs/review-$project_name" >"$work/review.log" 2>&1
+blender --background --factory-startup -t 3 --python-exit-code 1 -P src/pack_blends.py >"$work/pack.log" 2>&1
+"$python_bin" src/verify.py
+
+ffmpeg -v error -y -i "renders/$project_name.mp4" -vf "select='$frames',scale=304:540:flags=lanczos,tile=3x3:padding=4:margin=4:color=0x101013" -frames:v 1 -q:v 1 "renders/$project_name-preview.jpg"
+if [[ "${REFLEX_EDIT:-}" == "sessions" ]]; then
+    src/sessions-preview
+fi

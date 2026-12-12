@@ -281,6 +281,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "Export video (mp4, webm or gif by extension) in the background; poll render_status. quality=draft renders half size without motion blur. pt=true (or settings.renderer \"path\") path-traces meshes on a GPU with ray queries (else rasterised, with a warning).",
             schema: obj(json!({"output": {"type": "string", "description": "default renders/<name>.mp4 in the project"}, "quality": {"type": "string", "enum": ["draft", "final"], "default": "final"},
                 "from": {"type": "number"}, "to": {"type": "number"}, "audio": {"type": "boolean", "default": true}, "wait": {"type": "boolean"},
+                "video_from": {"type": "string", "description": "Copy all pictures from this full H.264 export and mix the project's audio into a different MP4. Visual edits are ignored. Use only when the picture is final."},
                 "unbaked": {"type": "boolean", "description": "true: render although a scene's simulation is not baked or its bake is stale (refused otherwise; bake with sim_bake)"},
                 "pt": {"type": "boolean", "description": "true: path-trace meshes; false: rasterise them; default the project's settings.renderer"}, "samples": {"type": "integer", "description": "path tracing: paths per pixel (default the project's samples, else 64; drafts trace a quarter)"},
                 "denoise": {"type": "boolean", "description": "path tracing: filter the noise (default true; frames also build on the previous ones)"},
@@ -537,7 +538,7 @@ impl Toolbox {
             "compare" => self.compare(&args),
             "fit_camera" => self.fit_camera(&args),
             "measure" => self.measure(&args),
-            "render" => self.render(&args),
+            "render" => self.render(&args, None),
             "render_status" => self.render_status(&args),
             "history" => self.history(&args),
             "audio_analyze" => self.audio_analyze(&args),
@@ -2290,7 +2291,7 @@ impl Toolbox {
         })
     }
 
-    fn render(&mut self, args: &Value) -> ToolResult {
+    pub(crate) fn render(&mut self, args: &Value, on_progress: Option<&dyn Fn(&Progress)>) -> ToolResult {
         let dir = self.dir(args)?;
         // A film whose simulation is not what the document says is not
         // exported without being asked for ("unbaked": true).
@@ -2313,6 +2314,7 @@ impl Toolbox {
             (None, None) => None,
             (f, t) => Some((f.unwrap_or(0.0), t.unwrap_or(project.settings.duration))),
         };
+        let video_from = get_str(args, "video_from").map(|s| self.path(s));
         let options = ExportOptions {
             output: output.clone(),
             quality,
@@ -2329,14 +2331,27 @@ impl Toolbox {
         let progress = Arc::new(Progress::default());
         let p2 = progress.clone();
         let dir2 = dir.clone();
+        let (finished, completion) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             let compiled = Compiled::new(&project);
-            export::export(&project, &compiled, &dir2, &options, &p2).map(|r: ExportReport| serde_json::to_value(r).unwrap_or_default())
+            let report = match video_from {
+                Some(video) => export::remix(&project, &compiled, &dir2, &video, &options, &p2),
+                None => export::export(&project, &compiled, &dir2, &options, &p2),
+            };
+            let _ = finished.send(());
+            report.map(|r: ExportReport| serde_json::to_value(r).unwrap_or_default())
         });
         let id = format!("render-{}", self.jobs.len() + 1);
         self.jobs.push((id.clone(), Job { project: dir, output, progress, started: Instant::now(), handle: Some(handle), result: None }));
         if args.get("wait").and_then(Value::as_bool).unwrap_or(false) {
             let job = &mut self.jobs.last_mut().unwrap().1;
+            // Keep the CLI's refresh rate but wake it as soon as the export
+            // ends. A worker panic disconnects the channel and reaches join.
+            if let Some(show) = on_progress {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = completion.recv_timeout(std::time::Duration::from_millis(250)) {
+                    show(&job.progress);
+                }
+            }
             let result = job.handle.take().unwrap().join().unwrap_or_else(|_| Err("render panicked".into()));
             job.result = Some(result);
         }
@@ -2789,6 +2804,10 @@ except Exception:
     pass
 scene.cycles.use_denoising = not preview
 if not preview:
+    # Reuse scene data across animation frames. The user's script runs
+    # after these defaults and can switch this off on memory-heavy scenes.
+    if r.engine == "CYCLES" and scene.frame_end > scene.frame_start:
+        r.use_persistent_data = True
     # Some builds (e.g. Ubuntu's) ship without OpenImageDenoise.
     # The flag isn't reliable either, so try the denoisers in turn.
     oidn = getattr(bpy.app.build_options, "openimagedenoise", True)
@@ -2801,6 +2820,9 @@ if not preview:
             pass
     else:
         scene.cycles.use_denoising = False
+    # Selecting OptiX for tracing alone leaves OpenImageDenoise on the CPU.
+    if hasattr(scene.cycles, "denoising_use_gpu") and device in ("OPTIX", "CPU"):
+        scene.cycles.denoising_use_gpu = device == "OPTIX"
 
 def frame_of(seconds):
     """Blender frame showing project time `seconds` (frame_start lands at LAHZA["at"])."""
@@ -2840,7 +2862,9 @@ print("LAHZA_DONE " + json.dumps({"frame_start": scene.frame_start, "frame_end":
     "width": r.resolution_x * r.resolution_percentage // 100, "height": r.resolution_y * r.resolution_percentage // 100,
     "fps": r.fps / r.fps_base, "engine": r.engine, "device": device, "devices": devices,
     "samples": scene.cycles.samples if r.engine == "CYCLES" else samples, "motion_blur": r.use_motion_blur,
-    "denoise": r.engine == "CYCLES" and scene.cycles.use_denoising, "frame_times": times}))
+    "denoise": r.engine == "CYCLES" and scene.cycles.use_denoising,
+    "denoising_use_gpu": r.engine == "CYCLES" and scene.cycles.use_denoising and getattr(scene.cycles, "denoising_use_gpu", False),
+    "persistent_data": r.engine == "CYCLES" and r.use_persistent_data, "frame_times": times}))
 "#;
 
 impl Toolbox {

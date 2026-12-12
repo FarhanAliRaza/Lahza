@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""FFmpeg settings scoped to this film's delivery command.
+
+Lahza sends the finished RGBA frames and its audio graph directly to FFmpeg.
+Select the Rec.709 matrix before the first YUV conversion. Keep probes intact.
+"""
+
+import os
+import sys
+
+args = sys.argv[1:]
+sessions = os.environ.get("REFLEX_EDIT") == "sessions"
+ffmpeg = os.environ["REFLEX_ENCODER"]
+copy_video = "-c:v" in args and args[args.index("-c:v") + 1] == "copy"
+if copy_video and "-b:a" in args and args[-1].endswith(".mp4"):
+    # A second sound mix keeps the first export's graded video.
+    args[args.index("-b:a") + 1] = "256k"
+if (
+    "rawvideo" in args
+    and "rgba" in args
+    and args[-1].endswith(".mp4")
+    and ("h264_nvenc" in args or "libx264" in args)
+):
+    options = [
+        "-vf",
+        "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos+accurate_rnd+full_chroma_inp,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-profile:v",
+        "high",
+        "-g",
+        "60",
+        "-force_key_frames",
+        "6,12,16,20,22,25,26" if sessions else "2,5,6,8,12,18,22,26",
+        "-metadata",
+        "title=Reflex 0.12.0 | Browser sessions" if sessions else "title=Reflex 0.12.0 | Nine seconds back",
+        "-metadata",
+        "comment=3D animation in Blender. Cut, type and sound in Lahza.",
+    ]
+    if "h264_nvenc" in args:
+        args[args.index("-preset") + 1] = "p6"
+        args[args.index("-cq") + 1] = "15"
+        options += ["-rc-lookahead", "24", "-bf", "3", "-forced-idr", "1"]
+    else:
+        args[args.index("-preset") + 1] = "medium"
+        args[args.index("-crf") + 1] = "16"
+    if "-b:a" in args:
+        args[args.index("-b:a") + 1] = "256k"
+    args[-1:-1] = options
+os.execv(ffmpeg, [ffmpeg, *args])

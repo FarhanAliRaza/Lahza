@@ -40,6 +40,7 @@ Usage:
                     [--frames N [--fps F] [--start K]]   a glTF model (Blender), or a baked sequence with {frame} in the name
   lahza motion bake <project> [--scene ID] [--seed N] [--force]   step the simulation (layers with \"body\") and keep it in sim/<scene>.bake
   lahza motion render <project> [-o out.mp4] [--draft] [--from S] [--to S] [--no-audio] [--cpu|--gpu]
+                    [--video-from FILE]   copy an existing full H.264 picture and replace its audio with this mix
                     [--unbaked]   render although a simulation is not baked or its bake is stale
                     [--pt|--raster] [--spp N] [--no-denoise]   path-trace meshes (default: the project's settings.renderer)
                     [--fast]   path-trace fast: 2 paths a pixel at half size through NVIDIA Ray Reconstruction (`just ngx`),
@@ -443,7 +444,7 @@ fn motion(tb: &mut Toolbox, args: &[String]) -> Result<(), String> {
             print(&tb.call("sim_bake", a)?.json);
         }
         "render" => {
-            let mut a = json!({"project": need()?, "wait": false});
+            let mut a = json!({"project": need()?, "wait": true});
             if let Some(o) = flag(args, "-o") {
                 a["output"] = json!(o);
             }
@@ -452,6 +453,9 @@ fn motion(tb: &mut Toolbox, args: &[String]) -> Result<(), String> {
             }
             if has(args, "--no-audio") {
                 a["audio"] = json!(false);
+            }
+            if has(args, "--video-from") {
+                a["video_from"] = json!(flag(args, "--video-from").ok_or("--video-from needs a video file")?);
             }
             if has(args, "--unbaked") {
                 a["unbaked"] = json!(true);
@@ -468,28 +472,19 @@ fn motion(tb: &mut Toolbox, args: &[String]) -> Result<(), String> {
                     a[f] = json!(v.parse::<f64>().map_err(|e| e.to_string())?);
                 }
             }
-            let job = tb.call("render", a)?.json["job"].as_str().unwrap_or("render-1").to_string();
-            loop {
-                let s = tb.call("render_status", json!({"job": job}))?.json;
-                match s["state"].as_str() {
-                    Some("running") => {
-                        eprint!("\r{:>5.1}%  {}/{} frames  {}   ", s["progress"].as_f64().unwrap_or(0.0) * 100.0, s["frames_done"], s["frames"], s["status"].as_str().unwrap_or(""));
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    Some("done") => {
-                        eprintln!();
-                        print(&s["report"]);
-                        print_profile(&s["report"]);
-                        if s["ok"] == false {
-                            return Err(format!("rendered, but not as asked: {}", s["errors"]));
-                        }
-                        break;
-                    }
-                    _ => {
-                        eprintln!();
-                        return Err(s["error"].as_str().unwrap_or("render failed").to_string());
-                    }
-                }
+            let s = tb.render(&a, Some(&|p| {
+                use std::sync::atomic::Ordering::Relaxed;
+                let status = p.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                eprint!("\r{:>5.1}%  {}/{} frames  {}   ", p.fraction() * 100.0, p.done.load(Relaxed), p.total.load(Relaxed), status);
+            }))?.json;
+            eprintln!();
+            if s["state"] != "done" {
+                return Err(s["error"].as_str().unwrap_or("render failed").to_string());
+            }
+            print(&s["report"]);
+            print_profile(&s["report"]);
+            if s["ok"] == false {
+                return Err(format!("rendered, but not as asked: {}", s["errors"]));
             }
         }
         "track" => {

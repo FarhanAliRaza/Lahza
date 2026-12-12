@@ -1041,7 +1041,8 @@ pub struct Gpu {
     /// Texels the image pool may hold on this device (`images::budget_for`).
     image_budget: usize,
     pub label: String,
-    /// The path tracer, where the device has ray queries.
+    /// Created on the first request for tracing or sky visibility. A
+    /// raster-only export never needs to compile the trace pipelines.
     tracer: Option<crate::pt::Tracer>,
     pub(crate) trace_error: Option<String>,
     /// With profiling: this frame's stages and GPU pass timestamps (the
@@ -1253,15 +1254,7 @@ impl Gpu {
         });
         let encoder = context.create_command_encoder(gpu::CommandEncoderDesc { name: "motion", buffer_count: RING as u32 });
         let label = format!("GPU · {}", info.device_name);
-        let (tracer, trace_error) = if !crate::pt::supported(&context) {
-            (None, Some(format!("{} has no ray queries", info.device_name)))
-        } else {
-            match crate::pt::Tracer::new(&context, profile) {
-                Ok(t) => (Some(t), None),
-                Err(e) => (None, Some(format!("path tracer: {e}"))),
-            }
-        };
-        // Every pipeline exists now: keep them for the next launch.
+        let trace_error = (!crate::pt::supported(&context)).then(|| format!("{} has no ray queries", info.device_name));
         context.save_pipeline_cache();
         // (A software device's "own memory" is the machine's.)
         let image_budget = if info.is_software_emulated { crate::images::MAX_TEXELS } else { crate::images::budget_for(info.device_memory, info.max_storage_buffer_range) };
@@ -1293,7 +1286,7 @@ impl Gpu {
             blur,
             resolve,
             label,
-            tracer,
+            tracer: None,
             trace_error,
             profile: profile.then(crate::profile::Profile::default),
         })
@@ -1312,7 +1305,20 @@ impl Gpu {
 
     /// Whether this GPU can path-trace.
     pub fn can_trace(&self) -> bool {
-        self.tracer.is_some()
+        self.trace_error.is_none()
+    }
+
+    pub(crate) fn init_tracer(&mut self) {
+        if self.tracer.is_some() || !self.can_trace() {
+            return;
+        }
+        match crate::pt::Tracer::new(&self.context, self.profile.is_some()) {
+            Ok(t) => {
+                self.tracer = Some(t);
+                self.context.save_pipeline_cache();
+            }
+            Err(e) => self.trace_error = Some(format!("path tracer: {e}")),
+        }
     }
 
     /// Why some meshes were not drawn (the mesh pool's budget), if so.
@@ -1416,6 +1422,9 @@ impl Gpu {
     /// next frame's lists are then built and recorded while the GPU works
     /// on this one. On an error the frame is not in flight.
     pub fn begin(&mut self, samples: &[DisplayList], fonts: &Fonts, images: &Images, footage: &[u32]) -> Result<u64, String> {
+        if self.tracer.is_none() && samples.iter().any(|list| !list.traces.is_empty()) {
+            self.init_tracer();
+        }
         let set = (0..FLIGHTS).find(|s| self.flights.iter().all(|f| f.set != *s)).ok_or("too many frames in flight")?;
         while self.sets.len() <= set {
             self.sets.push(FrameSet::new(&self.context, self.vis_samples));

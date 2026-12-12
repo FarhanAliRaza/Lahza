@@ -61,6 +61,7 @@ fn blender_preview_sees_the_timeline() {
     assert!(report["seconds_per_frame"].as_f64().unwrap() > 0.0, "{report:#}");
     assert_eq!(report["blender"]["width"], 160, "half size: {report:#}");
     assert_eq!(report["blender"]["motion_blur"], false, "{report:#}");
+    assert_eq!(report["blender"]["denoising_use_gpu"], false, "{report:#}");
     assert!(report["blender"]["device"].is_string(), "{report:#}");
     assert_eq!(out.images.len(), 1, "a sheet of the preview frames");
     let seen: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("timing.lahza/assets/blender/timing.json")).unwrap()).unwrap();
@@ -94,6 +95,8 @@ fn blender_script_becomes_footage() {
     let report = &out["report"];
     eprintln!("blender: {} on {}, {} s per frame", report["blender"]["engine"], report["blender"]["device"], report["seconds_per_frame"]);
     assert_eq!(report["frames"], 5, "{report:#}");
+    assert_eq!(report["blender"]["persistent_data"], true, "{report:#}");
+    assert!(report["blender"]["denoising_use_gpu"].is_boolean());
     let src = report["src"].as_str().unwrap().to_string();
     // The frames have transparency around the cube.
     let first = image::open(dir.join("three.lahza/assets/blender/cube/cube_0001.png")).unwrap().to_rgba8();

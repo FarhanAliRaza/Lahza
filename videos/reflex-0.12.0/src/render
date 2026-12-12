@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -z "${LAHZA:-}" && -x ../../target/release/lahza-motion ]]; then
+    export LAHZA="$PWD/../../target/release/lahza-motion"
+fi
+case "$1" in
+  *Reflex-0.12.0-sessions*.lahza*) export REFLEX_EDIT=sessions ;;
+esac
+export REFLEX_ENCODER
+REFLEX_ENCODER="$(command -v ffmpeg)"
+export PATH="$PWD/src/rec709:$PATH"
+exec src/film render "$@"

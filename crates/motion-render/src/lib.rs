@@ -109,8 +109,6 @@ pub struct Stats {
 }
 
 pub struct Renderer {
-    /// The fast mode: the shutter of the frame being drawn, in frames (0: no motion blur).
-    shutter: f32,
     pub fonts: Fonts,
     pub images: Images,
     pub footage: footage::Footage,
@@ -123,7 +121,8 @@ pub struct Renderer {
     #[cfg(test)]
     pub(crate) fail_gpu: u32,
     options: RenderOptions,
-    last: Option<(Vec<u8>, RgbaImage)>,
+    /// The encoder and held frames can read the same pixels.
+    last: Option<(Vec<u8>, Arc<RgbaImage>)>,
     /// Frames begun with `push` and not yet taken with `pop`, oldest first.
     queue: std::collections::VecDeque<Queued>,
     /// Counts the GPU devices this renderer has had: a queued frame begun
@@ -144,12 +143,20 @@ pub struct Renderer {
     painter: Option<Box<Renderer>>,
 }
 
+/// Keep the shutter with its samples, including while other frames are
+/// evaluated ahead of this one or when replaying after device loss.
+struct Samples {
+    states: Vec<FrameState>,
+    /// Fast path tracing uses one sample and the shutter duration in frames.
+    shutter: f32,
+}
+
 /// A frame between `Renderer::push` and `pop`.
 struct Queued {
     /// What determines its picture (`DisplayList::signature`s).
     key: Vec<u8>,
     /// The scene at its samples, to draw it again if its device is lost.
-    states: Vec<FrameState>,
+    samples: Samples,
     size: (u32, u32),
     work: Work,
 }
@@ -159,12 +166,14 @@ enum Work {
     Repeat,
     /// On the GPU: its flight there and the device it is on.
     Gpu { id: u64, device: u64 },
-    /// Drawn when it is taken (the CPU; a frame the GPU refused).
+    /// Drawn when it is taken (a frame the GPU refused).
     Later,
 }
 
 #[derive(Default)]
 struct Scratch {
+    /// An older output frame returned by the encoder.
+    rgba: Vec<u8>,
     accum: Vec<[f32; 4]>,
     groups: Vec<[f32; 4]>,
     target: Vec<[f32; 4]>,
@@ -175,7 +184,7 @@ impl Renderer {
     pub fn new(root: Option<&Path>, options: RenderOptions) -> Self {
         let (gpu, gpu_error) = match options.backend {
             Backend::Cpu => (None, None),
-            _ => match gpu_with_retry(options.allow_software_gpu, options.profile) {
+            _ => match gpu_with_retry(options) {
                 Ok(g) => (Some(g), None),
                 Err(e) => (None, Some(e)),
             },
@@ -199,7 +208,6 @@ impl Renderer {
             queue: Default::default(),
             device: 0,
             stats: Stats::default(),
-            shutter: 0.0,
             profile: options.profile.then(profile::Profile::default),
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
             scratch: Scratch::default(),
@@ -266,6 +274,9 @@ impl Renderer {
     /// (`RenderOptions::sky`).
     pub fn set_sky(&mut self, sky: bool) {
         if self.options.sky != sky {
+            if let Some(gpu) = self.gpu.as_mut().filter(|_| sky) {
+                gpu.init_tracer();
+            }
             self.options.sky = sky;
             self.last = None;
         }
@@ -274,6 +285,9 @@ impl Renderer {
     /// Path-trace meshes from the next frame (`None`: rasterise them).
     pub fn set_path(&mut self, path: Option<pt::TraceOptions>) {
         if self.options.path != path {
+            if let Some(gpu) = self.gpu.as_mut().filter(|_| path.is_some()) {
+                gpu.init_tracer();
+            }
             self.options.path = path;
             self.last = None;
         }
@@ -344,8 +358,8 @@ impl Renderer {
     /// The frame at timeline time `t`, with motion blur when the scene asks.
     /// Errs when the backend is `Gpu` and the GPU is missing or fails.
     pub fn try_render(&mut self, compiled: &Compiled, t: f64) -> Result<RgbaImage, String> {
-        let states = self.sample_states(compiled, t);
-        self.try_render_states(&states)
+        let samples = self.sample_states(compiled, t);
+        self.render_shared(&samples.states, samples.shutter).map(Arc::unwrap_or_clone)
     }
 
     /// Forgets what the path tracer accumulated over the frames before:
@@ -382,15 +396,16 @@ impl Renderer {
 
     /// The scene at the moments frame `t` samples: one, or with motion
     /// blur several across the shutter.
-    fn sample_states(&mut self, compiled: &Compiled, t: f64) -> Vec<FrameState> {
+    fn sample_states(&mut self, compiled: &Compiled, t: f64) -> Samples {
         let started = Instant::now();
         let mut states = Vec::new();
         // The fast mode traces one moment (Ray Reconstruction takes no
         // blurred picture) and blurs its picture along each texel's motion
         // over the shutter instead.
         let fast = self.options.path.is_some_and(|o| o.fast);
-        self.shutter = compiled.motion_blur_at(t).filter(|_| self.options.motion_blur && fast).map_or(0.0, |mb| (mb.shutter.min(720.0) / 360.0) as f32);
-        match compiled.motion_blur_at(t).filter(|_| self.options.motion_blur && !fast) {
+        let blur = compiled.motion_blur_at(t).filter(|_| self.options.motion_blur);
+        let shutter = blur.filter(|_| fast).map_or(0.0, |mb| (mb.shutter.min(720.0) / 360.0) as f32);
+        match blur.filter(|_| !fast) {
             Some(mb) => {
                 let n = mb.samples.clamp(2, 64);
                 let open = mb.shutter.min(720.0) / 360.0 * compiled.fps().frame();
@@ -418,7 +433,7 @@ impl Renderer {
         if let Some(p) = self.profile.as_mut() {
             p.stage("evaluate scene", started);
         }
-        states
+        Samples { states, shutter }
     }
 
     /// `try_render_states`; panics where it errs.
@@ -428,13 +443,31 @@ impl Renderer {
 
     /// Renders equally weighted sub-samples of one output frame.
     pub fn try_render_states(&mut self, states: &[FrameState]) -> Result<RgbaImage, String> {
-        let (lists, key) = self.prepare(states)?;
+        self.render_shared(states, 0.0).map(Arc::unwrap_or_clone)
+    }
+
+    fn render_shared(&mut self, states: &[FrameState], shutter: f32) -> Result<Arc<RgbaImage>, String> {
+        let (lists, key) = self.prepare(states, shutter)?;
+        self.count_frame();
         if let Some((last_key, image)) = &self.last {
             if *last_key == key {
                 self.stats.cached += 1;
                 return Ok(image.clone());
             }
         }
+        let image = self.draw(states, lists)?;
+        self.last = Some((key, image.clone()));
+        Ok(image)
+    }
+
+    fn count_frame(&mut self) {
+        self.stats.frames += 1;
+        if let Some(p) = self.profile.as_mut() {
+            p.frames += 1;
+        }
+    }
+
+    fn draw(&mut self, states: &[FrameState], lists: Vec<DisplayList>) -> Result<Arc<RgbaImage>, String> {
         let built = Instant::now();
         let main = lists[0].main();
         #[cfg(test)]
@@ -443,11 +476,9 @@ impl Renderer {
         let fail = false;
         let result = self.gpu.as_mut().map(|g| if fail { Err("ERROR_DEVICE_LOST (test)".to_string()) } else { g.render(&lists, &self.fonts, &self.images, &self.footage.dynamic) });
         self.take_gpu_profile(built);
-        let bytes = self.settle(result, lists, states, built)?;
+        let bytes = self.settle(result, lists, states)?;
         self.stats.raster_ms += built.elapsed().as_secs_f64() * 1000.0;
-        let image = RgbaImage::from_raw(main.width, main.height, bytes).expect("frame size");
-        self.last = Some((key, image.clone()));
-        Ok(image)
+        Ok(Arc::new(RgbaImage::from_raw(main.width, main.height, bytes).expect("frame size")))
     }
 
     /// Adds the GPU's stages and passes since `since` to the profile.
@@ -461,7 +492,7 @@ impl Renderer {
     }
 
     /// The display lists of a frame's samples and the key of its picture.
-    fn prepare(&mut self, states: &[FrameState]) -> Result<(Vec<DisplayList>, Vec<u8>), String> {
+    fn prepare(&mut self, states: &[FrameState], shutter: f32) -> Result<(Vec<DisplayList>, Vec<u8>), String> {
         if self.gpu.is_none() && self.options.backend == Backend::Gpu {
             return Err(format!("GPU unavailable: {}", self.gpu_error.as_deref().unwrap_or("no device")));
         }
@@ -488,7 +519,7 @@ impl Renderer {
             true => pt::TraceOptions { spp: if self.gpu.as_mut().is_some_and(|g| g.reconstructs()) { pt::FAST_SPP } else { pt::FAST_SPP_OWN }, ..o },
             false => o,
         });
-        let trace = trace.map(|o| pt::TraceOptions { spp: o.spp.div_ceil(n).max(1), temporal: o.temporal && n == 1, shutter: if o.fast { self.shutter } else { 0.0 }, ..o });
+        let trace = trace.map(|o| pt::TraceOptions { spp: o.spp.div_ceil(n).max(1), temporal: o.temporal && n == 1, shutter: if o.fast { shutter } else { 0.0 }, ..o });
         self.images.begin_frame();
         self.draw_pictures(states);
         let mut lists = self.build_lists(states, trace);
@@ -516,16 +547,17 @@ impl Renderer {
             p.add("display lists › frame key", built - keying);
         }
         self.stats.build_ms += (built - started).as_secs_f64() * 1000.0;
-        self.stats.frames += 1;
         if let Some(p) = self.profile.as_mut() {
-            p.frames += 1;
             p.add("display lists", built - started);
+            p.footage_frames = self.footage.decoded;
             p.add("display lists › meshes (generate, displace)", std::mem::take(&mut self.meshes.busy));
             p.add("display lists › meshes (place on targets)", std::mem::take(&mut self.meshes.placing));
             p.add("display lists › meshes (place on targets) › triangle setup", std::mem::take(&mut self.meshes.placing_setup));
             p.add("display lists › meshes (occluders)", std::mem::take(&mut self.meshes.occluding));
             p.add("display lists › meshes (shadow maps)", std::mem::take(&mut self.meshes.shadowing));
             p.add("display lists › images (load)", std::mem::take(&mut self.images.busy));
+            p.add("display lists › footage (decode or wait)", std::mem::take(&mut self.footage.decoding));
+            p.add("display lists › footage (textures)", std::mem::take(&mut self.footage.placing));
         }
         Ok((lists, key))
     }
@@ -533,7 +565,7 @@ impl Renderer {
     /// A frame's pixels from the GPU's answer (None: there is no GPU):
     /// a failed frame is tried again on a new device, then is an error or
     /// (the "auto" backend) drawn on the CPU; without a GPU the CPU draws.
-    fn settle(&mut self, result: Option<Result<Vec<u8>, String>>, lists: Vec<DisplayList>, states: &[FrameState], built: Instant) -> Result<Vec<u8>, String> {
+    fn settle(&mut self, result: Option<Result<Vec<u8>, String>>, lists: Vec<DisplayList>, states: &[FrameState]) -> Result<Vec<u8>, String> {
         let bytes = match result {
             Some(Ok(bytes)) => bytes,
             Some(Err(e)) => {
@@ -544,7 +576,7 @@ impl Renderer {
                 let fail_again = self.take_failure();
                 #[cfg(not(test))]
                 let fail_again = false;
-                let retried = gpu_with_retry(self.options.allow_software_gpu, self.options.profile).ok().and_then(|mut g| {
+                let retried = gpu_with_retry(self.options).ok().and_then(|mut g| {
                     let r = if fail_again { None } else { g.render(&lists, &self.fonts, &self.images, &self.footage.dynamic).ok() };
                     // (Frames queued on the old device are drawn again.)
                     self.gpu = Some(g);
@@ -574,13 +606,7 @@ impl Renderer {
                     }
                 }
             }
-            None => {
-                let bytes = self.cpu(&lists);
-                if let Some(p) = self.profile.as_mut() {
-                    p.add("cpu raster", built.elapsed());
-                }
-                bytes
-            }
+            None => self.cpu(&lists),
         };
         Ok(bytes)
     }
@@ -591,10 +617,22 @@ impl Renderer {
     /// sequence this way keeps the GPU busy: while it draws one frame the
     /// next is evaluated, built and recorded, and a traced frame at Open
     /// Image Denoise does not hold up the one being traced. (`render`
-    /// draws one frame at a time; do not mix the two.)
+    /// draws one frame at a time; do not mix the two.) On the CPU there
+    /// is no work in flight, so the frame is returned immediately.
     pub fn push(&mut self, compiled: &Compiled, t: f64) -> Result<Option<RgbaImage>, String> {
-        let states = self.sample_states(compiled, t);
-        let (lists, key) = self.prepare(&states)?;
+        let samples = self.sample_states(compiled, t);
+        Ok(self.push_states(samples)?.map(Arc::unwrap_or_clone))
+    }
+
+    fn push_states(&mut self, samples: Samples) -> Result<Option<Arc<RgbaImage>>, String> {
+        // Preparing a later frame replaces the current frame's footage.
+        // Draw while it is still available, without rebuilding the lists
+        // or the textures in pop. Drain any outstanding GPU work in order.
+        if self.gpu.is_none() && self.queue.is_empty() {
+            return self.render_shared(&samples.states, samples.shutter).map(Some);
+        }
+        let (lists, key) = self.prepare(&samples.states, samples.shutter)?;
+        self.count_frame();
         let main = lists[0].main();
         let began = Instant::now();
         let same = match self.queue.back() {
@@ -632,12 +670,12 @@ impl Renderer {
                 let _ = g.start_denoise(id);
             }
         }
-        self.queue.push_back(Queued { key, states, size: (main.width, main.height), work });
+        self.queue.push_back(Queued { key, samples, size: (main.width, main.height), work });
         self.take_gpu_profile(began);
         self.stats.raster_ms += began.elapsed().as_secs_f64() * 1000.0;
         let depth = if self.gpu.as_mut().is_some_and(|g| g.denoises_between()) { gpu::FLIGHTS } else { 2 };
         if self.queue.len() >= depth {
-            return self.pop();
+            return self.pop_shared();
         }
         Ok(None)
     }
@@ -645,32 +683,34 @@ impl Renderer {
     /// The oldest frame begun with `push`, or None when there is none
     /// left (call until then after the last `push`).
     pub fn pop(&mut self) -> Result<Option<RgbaImage>, String> {
+        Ok(self.pop_shared()?.map(Arc::unwrap_or_clone))
+    }
+
+    fn pop_shared(&mut self) -> Result<Option<Arc<RgbaImage>>, String> {
         let Some(q) = self.queue.pop_front() else { return Ok(None) };
         let taking = Instant::now();
         let image = match q.work {
             Work::Repeat => {
                 self.stats.cached += 1;
-                self.last.as_ref().map(|(_, image)| image.clone()).ok_or("a repeated frame with none before it")?
+                Some(self.last.as_ref().ok_or("a repeated frame with none before it")?.1.clone())
             }
             Work::Gpu { id, device } if device == self.device && self.gpu.is_some() => {
                 let result = self.gpu.as_mut().map(|g| g.finish(id));
                 self.take_gpu_profile(taking);
-                match result {
-                    Some(Ok(bytes)) => RgbaImage::from_raw(q.size.0, q.size.1, bytes).expect("frame size"),
-                    // As a frame drawn on its own would be: again on this
-                    // device, then on a new one.
-                    _ => {
-                        self.last = None;
-                        self.try_render_states(&q.states)?
-                    }
-                }
+                result.and_then(Result::ok).map(|bytes| Arc::new(RgbaImage::from_raw(q.size.0, q.size.1, bytes).expect("frame size")))
             }
-            Work::Gpu { .. } | Work::Later => {
-                self.last = None;
-                self.try_render_states(&q.states)?
-            }
+            Work::Gpu { .. } | Work::Later => None,
         };
         self.stats.raster_ms += taking.elapsed().as_secs_f64() * 1000.0;
+        // Rebuild lost work with its own footage and shutter. The original
+        // push already counted this frame.
+        let image = match image {
+            Some(image) => image,
+            None => {
+                let (lists, _) = self.prepare(&q.samples.states, q.samples.shutter)?;
+                self.draw(&q.samples.states, lists)?
+            }
+        };
         self.last = Some((q.key, image.clone()));
         Ok(Some(image))
     }
@@ -703,16 +743,26 @@ impl Renderer {
     }
 
     fn cpu(&mut self, lists: &[DisplayList]) -> Vec<u8> {
+        let raster_start = Instant::now();
         let main = lists[0].main();
         let (w, h) = (main.width as usize, main.height as usize);
         let weight = 1.0 / lists.len() as f32;
-        let Scratch { accum, groups, target } = &mut self.scratch;
-        // One sample writes every pixel; several add up into a cleared sum.
-        accum.resize(w * h, [0.0; 4]);
+        let Scratch { rgba, accum, groups, target } = &mut self.scratch;
+        // Reuse the last frame once the encoder has finished with it.
+        // If it is still being written, try an older buffer without waiting.
+        let mut out = self.last.take()
+            .and_then(|(_, image)| Arc::into_inner(image))
+            .map(RgbaImage::into_raw)
+            .unwrap_or_else(|| std::mem::take(rgba));
+        out.resize(w * h * 4, 0);
+        // One sample writes straight to the output. Only a multi-sample
+        // shutter needs a full-size float accumulator.
         if lists.len() > 1 {
+            accum.resize(w * h, [0.0; 4]);
             accum.fill([0.0; 4]);
         }
         for list in lists {
+            let started = Instant::now();
             // Every group is drawn in full before it is read.
             groups.resize(list.group_texels as usize, [0.0; 4]);
             for g in &list.groups {
@@ -742,12 +792,28 @@ impl Renderer {
                 raster::blur(groups, g.offset as usize, g.target.width as usize, g.target.height as usize, g.sigma, g.clamp, self.threads);
             }
             let src = raster::Sources { atlas: &self.fonts.atlas, images: &self.images.texels, groups, footage: &self.footage.dynamic, ops: &list.ops };
-            let write = if lists.len() == 1 { raster::Write::Replace } else { raster::Write::Accumulate(weight) };
+            let drawing = Instant::now();
             // Each list has its own main target (its tile ranges sit after its groups).
-            raster::raster(list, &list.main(), &src, accum, write, self.threads);
+            if lists.len() == 1 {
+                raster::raster_rgba(list, &src, &mut out, self.threads);
+            } else {
+                raster::raster(list, &list.main(), &src, accum, raster::Write::Accumulate(weight), self.threads);
+            }
+            if let Some(p) = self.profile.as_mut() {
+                p.add("cpu raster › groups", drawing - started);
+                p.add("cpu raster › main", drawing.elapsed());
+            }
         }
-        let mut out = vec![0u8; w * h * 4];
-        raster::resolve(accum, &mut out, self.threads);
+        if lists.len() > 1 {
+            let resolving = Instant::now();
+            raster::resolve(accum, &mut out, self.threads);
+            if let Some(p) = self.profile.as_mut() {
+                p.add("cpu raster › resolve", resolving.elapsed());
+            }
+        }
+        if let Some(p) = self.profile.as_mut() {
+            p.stage("cpu raster", raster_start);
+        }
         out
     }
 
@@ -882,11 +948,16 @@ fn motion_px(a: &FrameState, b: &FrameState) -> Option<f64> {
 /// Makes the GPU renderer, trying again on transient failures (a device
 /// busy or lost under contention); a missing or software-only device is not
 /// retried.
-fn gpu_with_retry(allow_software: bool, profile: bool) -> Result<gpu::Gpu, String> {
+fn gpu_with_retry(options: RenderOptions) -> Result<gpu::Gpu, String> {
     let mut last = String::new();
     for attempt in 0..3 {
-        match gpu::Gpu::new(allow_software, profile) {
-            Ok(g) => return Ok(g),
+        match gpu::Gpu::new(options.allow_software_gpu, options.profile) {
+            Ok(mut g) => {
+                if options.path.is_some() || options.sky {
+                    g.init_tracer();
+                }
+                return Ok(g);
+            }
             Err(e) if e.starts_with("only a software") || e.starts_with("no Vulkan device") && !e.contains("DEVICE_LOST") => return Err(e),
             Err(e) => last = e,
         }
