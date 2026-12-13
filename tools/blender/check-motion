@@ -1,0 +1,6 @@
+#!/bin/sh
+# Check relative paths from the caller's working directory.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+exec blender -b --factory-startup --disable-autoexec -t 5 --python-exit-code 1 \
+    -P "$here/motion_check/cli.py" -- "$@"
